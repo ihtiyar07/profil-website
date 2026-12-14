@@ -392,6 +392,28 @@ docker run --rm -i postgres:18-alpine sh -c '
 
 ---
 
+### Senaryo M: Güvenlik (`TLSv1.3`, `hostnossl reject`, `pg_stat_ssl`, `RLS`, `pgcrypto`)
+
+```bash
+docker run --rm -i postgres:18-alpine sh -c '
+  apk add --no-cache openssl >/dev/null 2>&1
+  su postgres -c "initdb -D /tmp/pgdata >/dev/null"
+  mkdir -p /tmp/pgcerts && chown postgres:postgres /tmp/pgcerts
+  openssl req -new -x509 -days 30 -nodes -text -out /tmp/pgcerts/server.crt \
+    -keyout /tmp/pgcerts/server.key -subj "/CN=pg-sec-lab" 2>/dev/null
+  chown postgres:postgres /tmp/pgcerts/server.key /tmp/pgcerts/server.crt && chmod 600 /tmp/pgcerts/server.key
+  printf "ssl = on\nssl_cert_file = '\''/tmp/pgcerts/server.crt'\''\nssl_key_file = '\''/tmp/pgcerts/server.key'\''\nssl_min_protocol_version = '\''TLSv1.3'\''\n" >> /tmp/pgdata/postgresql.conf
+  printf "local all all trust\nhostnossl all all 127.0.0.1/32 reject\nhostssl all all 127.0.0.1/32 scram-sha-256\n" > /tmp/pgdata/pg_hba.conf
+  chown postgres:postgres /tmp/pgdata/pg_hba.conf
+  su postgres -c "pg_ctl -D /tmp/pgdata start -w >/dev/null"
+  psql -U postgres -c "CREATE ROLE app_reader LOGIN PASSWORD '\''ReadPass123!'\'';"
+  PGPASSWORD=ReadPass123! psql "host=127.0.0.1 dbname=postgres user=app_reader sslmode=require" \
+    -c "SELECT a.pid, a.usename, s.ssl, s.version, s.cipher FROM pg_stat_activity a JOIN pg_stat_ssl s ON a.pid=s.pid WHERE a.usename IS NOT NULL;"
+'
+```
+
+---
+
 ## 4. Test Sonu Zorunlu Temizlik Protokolü
 
 Her test seansı bittikten sonra aşağıdaki komut çalıştırılarak sistemde artık kalmadığı teyit edilmelidir:

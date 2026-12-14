@@ -1,0 +1,104 @@
+---
+title: "Authentication (scram-sha-256), pg_hba.conf, SSL/TLS ve Aktif Session Denetimi"
+slug: "postgresql-authentication-hba-ve-ssl-tls"
+date: "2026-12-14"
+lang: "tr"
+summary: "PG18 md5 deprecation ve scram-sha-256 geçişi, cert/LDAP/Kerberos/peer örnekleri, SSL/TLS kurulumu, pg_hba_file_rules ve pg_stat_ssl ile aktif session denetimi."
+tags: ["PostgreSQL", "SSL", "TLS", "scram-sha-256", "pg_hba", "Laboratuvar"]
+parent: "postgresql-guvenlik-ve-erisim-mimarisi"
+order: 2
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Kimlik doğrulama ve ağ şifrelemesi, sunucunun dış dünyayla ilk temas noktasıdır. Bu katmanda yapılan tek bir kural hatası (`trust` veya `0.0.0.0/0` açık bırakma) tüm iç yetkilendirme duvarlarını anlamsızlaştırır.
+
+---
+
+## 1. `md5` Deprecation ve Authentication Yöntemleri
+
+- **`scram-sha-256` vs `md5`:** PostgreSQL 14+ ile varsayılan şifreleme `scram-sha-256` oldu; **PostgreSQL 18 ile birlikte `md5` parola doğrulaması resmi olarak deprecated (kullanımdan kaldırılma yolunda)** ilan edildi. Geçiş için `password_encryption = scram-sha-256` ayarlanıp kullanıcı şifreleri yenilenmelidir (`SELECT rolname FROM pg_authid WHERE rolpassword LIKE 'md5%';` ile eski kullanıcılar tespit edilir).
+- **Diğer Auth Yöntemleri (`pg_hba.conf` örnekleri):**
+  - **`peer` / `pg_ident.conf`:** Yalnızca `local` Unix soketinde OS kullanıcısını doğrular (`local all all peer map=dba_map`).
+  - **`cert`:** İstemciden TLS sertifikası ister (`hostssl all all 10.0.0.0/8 cert clientcert=verify-full`); sertifikadaki `CN` alanı DB rolüyle eşleşir.
+  - **`ldap`:** Kurumsal Active Directory / LDAP doğrulaması (`hostssl all all 10.0.0.0/8 ldap ldapserver=ad.corp.local ldapprefix="CORP\"`).
+  - **`gss` (Kerberos/GSSAPI):** Şifresiz SSO ve şifreli oturum desteği (`hostgssenc all all 10.0.0.0/8 gss`).
+
+---
+
+## 2. `pg_hba.conf` Kuralları ve SSL/TLS Kurulumu
+
+`pg_hba.conf` yukarıdan aşağı okunur ve **ilk eşleşen satır kazanır**. Şifresiz bağlantıları reddetmek için `hostnossl ... reject` kuralı `hostssl` satırlarının **üstüne** konmalıdır.
+
+### Sunucu TLS Kurulum Adımları (`postgresql.conf`)
+```ini
+ssl = on
+ssl_cert_file = '/etc/postgresql/certs/server.crt'
+ssl_key_file = '/etc/postgresql/certs/server.key'   # İzin mutlaka chmod 600 (postgres)
+ssl_min_protocol_version = 'TLSv1.3'
+```
+**İstemci `sslmode` Farkı:** `require` trafiği şifreler ama sertifika doğrulamaz; `verify-ca` sunucu sertifikasını CA ile doğrular; `verify-full` ek olarak hostname/CN eşleşmesini kontrol eder (MITM saldırılarına karşı üretim standardı).
+
+---
+
+## 3. Aktif Session ve SSL Bağlantı Denetimi
+
+Hangi kullanıcının hangi IP'den, TLS kullanıp kullanmadığını izlemek ve şüpheli bir oturumu sonlandırmak için `pg_stat_activity` ile `pg_stat_ssl` birleştirilir:
+
+```sql
+SELECT a.pid, a.usename, a.datname, a.client_addr, a.state,
+       s.ssl, s.version, s.cipher, a.query_start
+FROM pg_stat_activity a
+JOIN pg_stat_ssl s ON a.pid = s.pid
+WHERE a.usename IS NOT NULL
+ORDER BY a.query_start DESC;
+
+-- Şüpheli veya yetkisiz aktif oturumu sonlandırma:
+-- SELECT pg_terminate_backend(<pid>);
+```
+
+---
+
+## 4. Laboratuvar: TLSv1.3 Kurulumu, `hostnossl` Reddi ve `pg_stat_ssl`
+
+`postgres:18-alpine` üzerinde self-signed sertifika üretilip `hostnossl ... reject` ve `hostssl ... scram-sha-256` kurallarıyla yapılan canlı test:
+
+```bash
+# 1. Şifresiz bağlantı denemesi (sslmode=disable):
+PGPASSWORD=ReadPass123! psql "host=127.0.0.1 dbname=postgres user=app_reader sslmode=disable"
+```
+Gerçek Çıktı (Reddedildi):
+```text
+psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  pg_hba.conf rejects connection for host "127.0.0.1", user "app_reader", database "postgres", no encryption
+```
+
+```bash
+# 2. TLS bağlantısı ve aktif oturum doğrulaması:
+PGPASSWORD=ReadPass123! psql "host=127.0.0.1 dbname=postgres user=app_reader sslmode=require" -c "
+  SELECT a.pid, a.usename, a.client_addr, a.state, s.ssl, s.version, s.cipher
+  FROM pg_stat_activity a JOIN pg_stat_ssl s ON a.pid = s.pid WHERE a.usename IS NOT NULL;"
+```
+Gerçek Çıktı:
+```text
+ pid |  usename   | client_addr | state  | ssl | version |         cipher         
+-----+------------+-------------+--------+-----+---------+------------------------
+  42 | app_reader | 127.0.0.1   | active | t   | TLSv1.3 | TLS_AES_256_GCM_SHA384
+```
+Ayrıca `SELECT line_number, type, auth_method, error FROM pg_hba_file_rules;` sorgusuyla `pg_hba.conf` sözdizimi hataları sunucuyu yeniden başlatmadan kontrol edilebilir.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: The pg_hba.conf File (Chapter 21.1)",
+      url: "https://www.postgresql.org/docs/current/auth-pg-hba-conf.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Secure TCP/IP Connections with SSL",
+      url: "https://www.postgresql.org/docs/current/ssl-tcp.html"
+    },
+    {
+      title: "PostgreSQL Documentation: pg_stat_ssl View",
+      url: "https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW"
+    }
+  ]}
+/>

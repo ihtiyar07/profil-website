@@ -1,0 +1,69 @@
+---
+title: "PostgreSQL Güvenlik Mimarisi: Savunma Katmanları ve Erişim Kontrolü"
+slug: "postgresql-guvenlik-ve-erisim-mimarisi"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL'in 5 katmanlı güvenlik modeli: SSL/TLS ağ şifrelemesi, pg_hba.conf kimlik doğrulama, Role/Default Privileges, Row Level Security, pgaudit ve hardening."
+tags: ["PostgreSQL", "Güvenlik", "TLS", "RLS", "Mimari"]
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL güvenliği tek bir ayardan ibaret değildir; bir istemcinin ağ üzerinden sunucuya bağlanmasından tablodaki tek bir satırı okumasına kadar **beş ardışık savunma katmanından** oluşur. Her katman bir sonrakini izole eder; ağ katmanı atlatılsa bile rol yetkileri, rol yetkileri aşılabilse bile satır seviyesi güvenlik (RLS) devreye girer.
+
+Bu rehber dizisi; rol hiyerarşisinden `TLSv1.3` sertifika kurulumuna, `scram-sha-256` ve aktif oturum denetiminden multi-tenant `RLS` izolasyonuna, `SECURITY DEFINER` açıklarından `pgcrypto` ve hardening checklist'ine kadar tüm güvenlik katmanlarını Docker laboratuvarlarıyla ele alır.
+
+---
+
+## 1. Beş Katmanlı Güvenlik Akışı
+
+<Mermaid
+  title="1. PostgreSQL İstek ve Güvenlik Katmanları"
+  ariaLabel="Ağ ve TLS katmanından pg_hba, rol yetkisi, RLS ve audit katmanlarına geçiş"
+  code={`
+flowchart LR
+    Net["1. Ağ & SSL/TLS<br/>(listen_addresses, TLSv1.3)"] --> HBA["2. pg_hba.conf & Auth<br/>(scram-sha-256, cert, LDAP)"]
+    HBA --> Role["3. Role & Privileges<br/>(GRANT, Default Privileges)"]
+    Role --> RLS["4. Row Level Security<br/>(Kiracı İzolasyonu)"]
+    RLS --> Audit["5. Audit & Şifreleme<br/>(pgaudit, pgcrypto, Disk)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef mem fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef storage fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class Net,HBA,Role primary
+    class RLS,Audit mem
+`}
+  summarySteps={[
+    "1. Bağlantı önce listen_addresses ve SSL/TLS katmanında şifrelenir, ardından pg_hba.conf kurallarıyla kimlik doğrulanır.",
+    "2. Doğrulanan oturum yalnızca kendi rol yetkileri (GRANT) ve varsa tablo üzerindeki RLS politikaları dahilinde veri görür.",
+    "3. Tüm DDL/DML hareketleri pgaudit veya log_statement üzerinden izlenir."
+  ]}
+/>
+
+---
+
+## 2. Rehber Alt Konuları ve Laboratuvar Modülleri
+
+1. **[Roller & Default Privileges](/posts/postgresql-rol-yetkilendirme-ve-default-privileges):** `NOLOGIN` grup rolleri, `PUBLIC` şeması riski ve `ALTER DEFAULT PRIVILEGES FOR ROLE` tuzağı.
+2. **[Auth, pg_hba, SSL & Session](/posts/postgresql-authentication-hba-ve-ssl-tls):** `md5` deprecation ve `scram-sha-256`, `cert`/`LDAP`/`Kerberos`/`peer` örnekleri, `SSL/TLS` kurulumu ve `pg_stat_ssl` ile aktif oturum denetimi.
+3. **[Row Level Security & Multi-Tenant](/posts/postgresql-row-level-security-ve-multi-tenant):** `ENABLE` vs `FORCE RLS`, `PgBouncer` oturum değişkeni sızıntısı önleme ve indeks destekli kiracı izolasyonu.
+4. **[SECURITY DEFINER & Audit](/posts/postgresql-security-definer-ve-pgaudit):** `search_path` yetki yükseltme riski ve `SET search_path` koruması, `log_statement` vs `pgaudit`.
+5. **[Şifreleme, Secret & Hardening](/posts/postgresql-sifreleme-secret-ve-hardening-checklist):** TDE durumu, `pgcrypto` parola/veri şifreleme, Vault dinamik rolleri ve production hardening checklist.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Client Authentication (Chapter 21)",
+      url: "https://www.postgresql.org/docs/current/client-authentication.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Database Roles (Chapter 22)",
+      url: "https://www.postgresql.org/docs/current/user-manag.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Row Security Policies (Chapter 5.9)",
+      url: "https://www.postgresql.org/docs/current/ddl-rowsecurity.html"
+    }
+  ]}
+/>

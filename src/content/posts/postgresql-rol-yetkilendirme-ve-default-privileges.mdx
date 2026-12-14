@@ -1,0 +1,99 @@
+---
+title: "Role Sistemi, Yetkilendirme, Default Privileges ve PUBLIC Riski"
+slug: "postgresql-rol-yetkilendirme-ve-default-privileges"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL NOLOGIN grup rolleri, PG15+ PUBLIC şeması kısıtlaması, GRANT/REVOKE hiyerarşisi ve ALTER DEFAULT PRIVILEGES FOR ROLE tuzağı."
+tags: ["PostgreSQL", "Güvenlik", "Role", "Privileges", "Laboratuvar"]
+parent: "postgresql-guvenlik-ve-erisim-mimarisi"
+order: 1
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL'de kullanıcı ve grup ayrımı yoktur; her ikisi de **Role** (`pg_roles`) olarak tanımlanır. `CREATE USER` komutu aslında varsayılan olarak `LOGIN` yetkisine sahip bir rol oluşturur, `CREATE ROLE` ise varsayılan olarak `NOLOGIN` üretir.
+
+---
+
+## 1. En Az Yetki (Least Privilege) ve Grup Rolleri
+
+Production'da her geliştiriciye veya uygulamaya doğrudan tablo yetkisi vermek yerine **katmanlı rol modeli** uygulanır:
+- **Grup Rolleri (`NOLOGIN`):** `app_read`, `app_write`, `app_ddl`.
+- **Uygulama Rolleri (`LOGIN`):** `svc_api` (üyesi: `app_read`, `app_write`), `svc_migrator` (üyesi: `app_ddl`).
+- **`INHERIT` vs `NOINHERIT`:** Varsayılan `INHERIT` sayesinde üye olunan grubun yetkileri otomatik kullanılır. Yönetici rollerinde (`NOINHERIT`) ise ek yetki gerektiğinde bilinçli olarak `SET ROLE admin_group;` çalıştırılması sağlanır.
+
+### `PUBLIC` Şeması ve `PUBLIC` Rolü Riski
+PostgreSQL'de her yeni rol otomatik olarak `PUBLIC` sözde rolünün üyesidir:
+- **PG14 ve Öncesi:** `PUBLIC` rolü varsayılan olarak `public` şemasında `CREATE` yetkisine sahipti; herhangi bir kullanıcı bu şemada tablo/fonksiyon açıp `search_path` üzerinden diğer kullanıcıları hedef alabilirdi.
+- **PG15+:** `public` şemasındaki `CREATE` yetkisi `PUBLIC` rolünden kaldırıldı (yalnızca veritabanı sahibi oluşturabilir). Yine de yeni veritabanlarında `REVOKE ALL ON DATABASE appdb FROM PUBLIC;` uygulanması önerilir.
+
+---
+
+## 2. `ALTER DEFAULT PRIVILEGES` Tuzağı
+
+`GRANT SELECT ON ALL TABLES IN SCHEMA app_sch TO app_reader;` komutu yalnızca **o an var olan** tabloları kapsar; ertesi gün `migrator` rolü yeni bir tablo oluşturduğunda `app_reader` okuyamaz.
+
+Çözüm için kullanılan `ALTER DEFAULT PRIVILEGES` komutunda en sık yapılan hata **`FOR ROLE`** belirtmemektir: Eğer komutu `postgres` olarak `FOR ROLE` yazmadan çalıştırırsanız kural yalnızca `postgres`'in açtığı tablolar için geçerli olur; `migrator`'ın açtığı tablolarda çalışmaz!
+
+---
+
+## 3. Laboratuvar: `Default Privileges` Hatası ve Çözümü
+
+`postgres:18-alpine` üzerinde `migrator` ve `app_reader` rolleriyle yapılan test:
+
+```sql
+CREATE SCHEMA app_sch;
+CREATE ROLE migrator LOGIN PASSWORD 'MigPass123!';
+CREATE ROLE app_reader LOGIN PASSWORD 'ReadPass123!';
+GRANT USAGE, CREATE ON SCHEMA app_sch TO migrator;
+GRANT USAGE ON SCHEMA app_sch TO app_reader;
+
+-- 1. Problem: migrator tablo açar, app_reader okuyamaz:
+SET ROLE migrator;
+CREATE TABLE app_sch.invoices (id INT, amount NUMERIC);
+RESET ROLE;
+
+SET ROLE app_reader;
+SELECT * FROM app_sch.invoices;
+-- Çıktı: ERROR:  permission denied for table invoices
+RESET ROLE;
+
+-- 2. Çözüm: FOR ROLE migrator ile varsayılan yetki tanımlama:
+ALTER DEFAULT PRIVILEGES FOR ROLE migrator IN SCHEMA app_sch
+  GRANT SELECT ON TABLES TO app_reader;
+
+SET ROLE migrator;
+CREATE TABLE app_sch.payments (id INT, amount NUMERIC);
+RESET ROLE;
+
+SET ROLE app_reader;
+SELECT count(*) FROM app_sch.payments;
+```
+
+Gerçek Çıktı:
+```text
+ERROR:  permission denied for table invoices
+ALTER DEFAULT PRIVILEGES
+ count 
+-------
+     0
+(1 row)
+```
+Yeni açılan `app_sch.payments` tablosuna `app_reader` hiçbir ek `GRANT` gerektirmeden erişebilmiştir (`invoices` gibi önceden açılan tablolar için tek seferlik `GRANT SELECT ON ALL TABLES` çalıştırılır).
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Role Membership and Privileges",
+      url: "https://www.postgresql.org/docs/current/role-membership.html"
+    },
+    {
+      title: "PostgreSQL Documentation: ALTER DEFAULT PRIVILEGES",
+      url: "https://www.postgresql.org/docs/current/sql-alterdefaultprivileges.html"
+    },
+    {
+      title: "PostgreSQL 15 Release Notes: Revoke PUBLIC CREATE on public schema",
+      url: "https://www.postgresql.org/docs/15/release-15.html"
+    }
+  ]}
+/>

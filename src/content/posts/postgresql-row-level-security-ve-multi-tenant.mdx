@@ -1,0 +1,104 @@
+---
+title: "Row Level Security (RLS) ve Multi-Tenant İzolasyon"
+slug: "postgresql-row-level-security-ve-multi-tenant"
+date: "2026-12-14"
+lang: "tr"
+summary: "ENABLE vs FORCE ROW LEVEL SECURITY, PERMISSIVE vs RESTRICTIVE politikalar, PgBouncer oturum değişkeni sızıntısı önleme ve RLS indeks performansı."
+tags: ["PostgreSQL", "RLS", "Multi-Tenant", "Güvenlik", "Laboratuvar"]
+parent: "postgresql-guvenlik-ve-erisim-mimarisi"
+order: 3
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Çok kiracılı (multi-tenant) SaaS uygulamalarında yalnızca uygulama katmanındaki `WHERE tenant_id = ?` filtresine güvenmek, tek bir unutulan filtrede tüm müşterilerin verilerinin sızmasına yol açar. **Row Level Security (RLS)**, satır bazlı erişim kontrolünü doğrudan veritabanı motoruna taşır.
+
+---
+
+## 1. `ENABLE` vs `FORCE RLS` ve Politika Türleri
+
+- **`ENABLE ROW LEVEL SECURITY`:** Tabloda RLS'yi açar; ancak **tablo sahibi (`owner`)**, `superuser` ve `BYPASSRLS` yetkili roller varsayılan olarak RLS'yi atlar.
+- **`FORCE ROW LEVEL SECURITY`:** Tablo sahibini de RLS kurallarına tabi tutar (`superuser` ve `BYPASSRLS` hariç).
+- **`PERMISSIVE` vs `RESTRICTIVE`:** Varsayılan `PERMISSIVE` politikalar birbirine **`OR`** ile bağlanır (biri izin verirse geçer). `RESTRICTIVE` politikalar ise **`AND`** ile bağlanır ve tüm kısıtlamaların aynı anda sağlanmasını zorunlu kılar.
+- **View ve PG15+ `security_invoker`:** Varsayılan olarak bir `VIEW` onu oluşturan kullanıcının (genellikle tablo sahibi!) yetkisiyle çalışır ve RLS'yi aşabilir. Multi-tenant ortamlarda `CREATE VIEW ... WITH (security_invoker = true)` kullanılmalıdır.
+
+---
+
+## 2. Connection Pooling (`PgBouncer`) Tuzağı
+
+`PgBouncer` transaction pooling modunda aynı backend bağlantısı farklı kiracıların istekleri arasında paylaşılır:
+- ❌ `SET app.tenant_id = 'tenant_a';` → Oturum boyunca kalır; bir sonraki istek başka bir kiracıya ait olsa bile eski değeri okuyabilir!
+- ✅ `SET LOCAL app.tenant_id = 'tenant_a';` veya `SELECT set_config('app.tenant_id', 'tenant_a', true);` → Yalnızca mevcut transaction süresince geçerlidir ve `COMMIT`/`ROLLBACK` anında otomatik temizlenir.
+
+<Mermaid
+  title="1. Multi-Tenant RLS ve İndeks Entegrasyonu"
+  ariaLabel="Transaction lokal tenant_id değişkeninin RLS politikası ve B-Tree indeksi üzerinden yalnızca ilgili kiracı satırlarını döndürmesi"
+  code={`
+flowchart LR
+    Req["İstek: set_config(..., true)"] --> RLS["RLS USING Koşulu<br/>(tenant_id = current_setting)"]
+    RLS --> Planner["Query Planner<br/>(Koşulu Sorguya Ekler)"]
+    Planner --> Idx["Index Scan (idx_tenant_id)<br/>Yalnızca Kiracı A Satırları"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Req,RLS,Planner primary
+    class Idx fast
+`}
+  summarySteps={[
+    "1. set_config(..., true) transaction sonunda sıfırlandığı için PgBouncer havuzunda kiracı sızıntısı olmaz.",
+    "2. RLS koşulu planner tarafından doğrudan sorgunun WHERE bloğuna eklenir ve tenant_id indeksini kullanabilir."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: RLS İzolasyonu ve `EXPLAIN` İndeks Kullanımı
+
+`postgres:18-alpine` üzerinde 10.000 satırlık (`5.000` `tenant_a`, `5.000` `tenant_b`) `orders_rls` tablosuyla yapılan test:
+
+```sql
+ALTER TABLE orders_rls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON orders_rls
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+SET ROLE saas_app;
+-- 1. Kiracı değişkeni atanmadan sorgu (0 satır döner):
+SELECT count(*) AS without_tenant FROM orders_rls;
+
+-- 2. Kiracı seçilince yalnızca 5000 satır ve indeks kullanımı:
+SELECT set_config('app.tenant_id', 'tenant_a', false);
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM orders_rls;
+```
+
+Gerçek Çıktılar:
+```text
+ without_tenant 
+----------------
+              0
+
+ Bitmap Heap Scan on orders_rls  (actual time=0.350..1.435 rows=5000.00 loops=1)
+   Recheck Cond: (tenant_id = current_setting('app.tenant_id'::text, true))
+   Buffers: shared hit=69
+   ->  Bitmap Index Scan on idx_orders_rls_tenant  (actual time=0.267..0.267 rows=5000.00 loops=1)
+ Execution Time: 2.079 ms
+```
+**Sonuç:** `app.tenant_id` atanmadığında hiçbir satır sızmadı (`0`); atandığında ise planner RLS koşulunu doğrudan `idx_orders_rls_tenant` indeksiyle birleştirerek `2.079 ms`'de yalnızca `tenant_a` kayıtlarını getirdi.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Row Security Policies (Chapter 5.9)",
+      url: "https://www.postgresql.org/docs/current/ddl-rowsecurity.html"
+    },
+    {
+      title: "PostgreSQL Documentation: CREATE VIEW (security_invoker)",
+      url: "https://www.postgresql.org/docs/current/sql-createview.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Configuration Functions (set_config)",
+      url: "https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADMIN-SET"
+    }
+  ]}
+/>

@@ -1,0 +1,109 @@
+---
+title: "SECURITY DEFINER Riskleri, pgaudit ve Log Tabanlı Denetim"
+slug: "postgresql-security-definer-ve-pgaudit"
+date: "2026-12-14"
+lang: "tr"
+summary: "SECURITY DEFINER fonksiyonlarında search_path yetki yükseltme açığı ve SET search_path savunması, log_statement vs pgaudit denetim mimarisi."
+tags: ["PostgreSQL", "SECURITY DEFINER", "pgaudit", "Audit", "Güvenlik", "Laboratuvar"]
+parent: "postgresql-guvenlik-ve-erisim-mimarisi"
+order: 4
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Kullanıcıların yetkisi olmayan verilere kontrollü erişim sağlaması için yazılan `SECURITY DEFINER` fonksiyonlar ve veritabanı hareketlerini kayıt altına alan denetim (audit) mekanizmaları, yanlış yapılandırıldığında ciddi güvenlik açıkları yaratır.
+
+---
+
+## 1. `SECURITY DEFINER` Yetki Yükseltme Riski
+
+Varsayılan `SECURITY INVOKER` fonksiyonlar, fonksiyonu *çağıran* kullanıcının yetkisiyle çalışır. `SECURITY DEFINER` ise fonksiyonu *oluşturan (sahip)* kullanıcının —genellikle `postgres` superuser!— yetkisiyle çalışır.
+
+**Saldırı Senaryosu:** Eğer `SECURITY DEFINER` bir fonksiyon içinde `search_path` sabitlenmemişse ve fonksiyon şema ön eki olmayan bir nesneye (`SELECT * FROM users` veya `=` operatörü) başvuruyorsa, saldırgan kendi oturumunda `SET search_path = malicious_schema, public;` yaparak sahte bir tablo/operatör üzerinden superuser yetkisiyle kod çalıştırabilir!
+
+**Zorunlu Savunma:**
+1. Fonksiyon tanımına mutlaka **`SET search_path = pg_catalog, pg_temp`** (veya ilgili uygulama şeması) ekleyin.
+2. Tüm tablo ve fonksiyon çağrılarını şema ön ekli (`public.orders_rls`) yazın.
+3. `REVOKE ALL ON FUNCTION ... FROM PUBLIC;` uygulayıp yalnızca yetkili rollere `EXECUTE` verin.
+
+<Mermaid
+  title="1. SECURITY DEFINER Fonksiyonunda search_path Koruması"
+  ariaLabel="search_path sabitlenmeyen SECURITY DEFINER fonksiyonunun ele geçirilmesi ile SET search_path savunması"
+  code={`
+flowchart LR
+    Call["Düşük Yetkili Rol Çağırır"] --> Check{"SET search_path<br/>Var mı?"}
+    Check -->|"Hayır (Açık)"| Hijack["Oturum search_path ile<br/>Superuser Yetki Yükseltme"]
+    Check -->|"Evet (pg_catalog, pg_temp)"| Safe["Sabit Şema Çözümlemesi<br/>(Güvenli Çalışma)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Call,Check primary
+    class Hijack warn
+    class Safe fast
+`}
+  summarySteps={[
+    "1. SECURITY DEFINER fonksiyonlar sahibinin (genellikle superuser) yetkisiyle çalıştığı için çağıran oturumun search_path'ine güvenemez.",
+    "2. SET search_path = pg_catalog, pg_temp eklendiğinde fonksiyon dış manipülasyondan izole edilir."
+  ]}
+/>
+
+---
+
+## 2. Log Tabanlı Denetim vs `pgaudit`
+
+- **Standart PostgreSQL Logları:** `log_connections = on`, `log_disconnections = on` ve `log_statement = 'ddl'` bağlantı ve şema değişikliklerini yakalar. Yüksek trafikli sistemlerde `log_statement = 'all'` açmak tüm `SELECT` sorgularını diske basacağı için ciddi G/Ç darboğazı yaratır.
+- **`pgaudit` Eklentisi:** Standart loglama bir `DO $$ ... $$` bloğunun veya `VIEW` içinden hangi tabloların okunduğunu detaylandıramaz. `pgaudit` (`shared_preload_libraries = 'pgaudit'`, `pgaudit.log = 'ddl, write, role'`) ise nesne seviyesinde ayrıntılı denetim kaydı üretir.
+
+---
+
+## 3. Laboratuvar: `SECURITY DEFINER` Koruması ve `DDL` Denetim Logu
+
+`postgres:18-alpine` üzerinde `log_statement = ddl` ve `log_connections = on` ile alınan gerçek çıktılar:
+
+```sql
+CREATE OR REPLACE FUNCTION get_order_count_safe()
+RETURNS BIGINT
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT count(*) FROM public.orders_rls;
+$$;
+
+SELECT proowner::regrole, prosecdef, proconfig
+FROM pg_proc WHERE proname = 'get_order_count_safe';
+```
+
+Gerçek Çıktı:
+```text
+ proowner | prosecdef |              proconfig              
+----------+-----------+-------------------------------------
+ postgres | t         | {"search_path=pg_catalog, pg_temp"}
+```
+
+Sunucu Denetim Logu (`log_connections = on`, `log_statement = 'ddl'`):
+```text
+LOG:  connection authenticated: user="postgres" method=trust
+LOG:  connection authorized: user=postgres database=postgres application_name=psql
+LOG:  statement: CREATE ROLE saas_app LOGIN PASSWORD 'AppPass!';
+LOG:  statement: ALTER TABLE orders_rls ENABLE ROW LEVEL SECURITY;
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Writing SECURITY DEFINER Functions Safely",
+      url: "https://www.postgresql.org/docs/current/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY"
+    },
+    {
+      title: "PostgreSQL Documentation: Error Reporting and Logging",
+      url: "https://www.postgresql.org/docs/current/runtime-config-logging.html"
+    },
+    {
+      title: "pgAudit: PostgreSQL Audit Extension",
+      url: "https://www.pgaudit.org/"
+    }
+  ]}
+/>

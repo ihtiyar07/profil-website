@@ -248,6 +248,32 @@ export const navSections: NavSection[] = [
             href: '/posts/postgresql-partitionwise-inheritance-ve-fdw'
           }
         ]
+      },
+      {
+        title: 'Güvenlik & Erişim Kontrolü',
+        href: '/posts/postgresql-guvenlik-ve-erisim-mimarisi',
+        children: [
+          {
+            title: 'Roller & Default Privileges',
+            href: '/posts/postgresql-rol-yetkilendirme-ve-default-privileges'
+          },
+          {
+            title: 'Auth, pg_hba, SSL & Session',
+            href: '/posts/postgresql-authentication-hba-ve-ssl-tls'
+          },
+          {
+            title: 'RLS & Multi-Tenant İzolasyon',
+            href: '/posts/postgresql-row-level-security-ve-multi-tenant'
+          },
+          {
+            title: 'SECURITY DEFINER & pgaudit',
+            href: '/posts/postgresql-security-definer-ve-pgaudit'
+          },
+          {
+            title: 'Şifreleme, Vault & Hardening',
+            href: '/posts/postgresql-sifreleme-secret-ve-hardening-checklist'
+          }
+        ]
       }
     ]
   },

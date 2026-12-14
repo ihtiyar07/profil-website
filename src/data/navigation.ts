@@ -222,6 +222,32 @@ export const navSections: NavSection[] = [
             href: '/posts/postgresql-production-performans-analizi-ve-regresyon'
           }
         ]
+      },
+      {
+        title: 'Veri Modelleme & DBA SQL',
+        href: '/posts/postgresql-veri-modelleme-ve-dba-sql',
+        children: [
+          {
+            title: 'Veri Tipleri & Depolama',
+            href: '/posts/postgresql-veri-tipleri-ve-depolama-maliyeti'
+          },
+          {
+            title: 'Constraint, Trigger & Migration',
+            href: '/posts/postgresql-constraint-trigger-view-ve-migration'
+          },
+          {
+            title: 'JSONB, Array, Enum & Range',
+            href: '/posts/postgresql-jsonb-array-enum-ve-range-tipleri'
+          },
+          {
+            title: 'Declarative Partitioning',
+            href: '/posts/postgresql-declarative-partitioning-ve-bakim'
+          },
+          {
+            title: 'Partition-Wise & postgres_fdw',
+            href: '/posts/postgresql-partitionwise-inheritance-ve-fdw'
+          }
+        ]
       }
     ]
   },

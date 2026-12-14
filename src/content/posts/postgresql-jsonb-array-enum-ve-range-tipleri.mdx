@@ -1,0 +1,104 @@
+---
+title: "JSONB, Array, Enum ve Range Tipleri: Operatörler, İndeksleme ve Sınırlar"
+slug: "postgresql-jsonb-array-enum-ve-range-tipleri"
+date: "2026-12-14"
+lang: "tr"
+summary: "JSON vs JSONB, MVCC/TOAST güncelleme maliyeti, Array ve ENUM migration sınırları, Range tipleri ([)) ve EXCLUDE USING gist ile çakışma önleme."
+tags: ["PostgreSQL", "JSONB", "Array", "Enum", "Range", "Laboratuvar"]
+parent: "postgresql-veri-modelleme-ve-dba-sql"
+order: 3
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL ilişkisel sütunların yanında yarı yapısal ve özel veri tiplerini doğrudan çekirdekte destekler. Ancak her tipin depolama, MVCC güncelleme ve şema evrimi (migration) açısından farklı maliyetleri vardır.
+
+---
+
+## 1. `JSONB`, `Array` ve `ENUM` Sınırları
+
+### `JSON` vs `JSONB`
+- **`JSON`:** Ham metni aynen saklar (boşlukları ve tekrar eden anahtarları korur), her sorguda yeniden parse edilir.
+- **`JSONB`:** Ayrıştırılmış ikili (binary) formatta saklanır, **GIN** indekslenebilir (`jsonb_ops` tüm `->`, `->>`, `?`, `@>` operatörlerini; `jsonb_path_ops` yalnızca `@>` kapsama operatörünü daha küçük boyutta destekler).
+- **MVCC ve TOAST Maliyeti:** `JSONB` sütunu içindeki tek bir alanı güncellemek bile MVCC gereği tüm satırın (ve 2KB üstüyse TOAST chunk'larının) yeniden yazılmasına yol açar. Sık güncellenen alanlar `JSONB` içine gömülmemelidir.
+
+### `Array` ve `ENUM`
+- **Array (`text[]`, `int[]`):** `ANY()`, `ALL()`, `unnest()` ve GIN (`@>`, `&&`) ile küçük etiket/özellik listeleri için pratiktir; ancak elemanlara `FOREIGN KEY` bağlanamaz.
+- **ENUM:** Diskte 4 bayt yer kaplar (`pg_enum`). `ALTER TYPE ... ADD VALUE` yeni değer ekler; ancak mevcut bir değeri **silmek veya sırasını değiştirmek** doğrudan desteklenmez (yeni tip oluşturup tabloyu dönüştürmek gerekir). Sık değişen listelerde lookup tablosu veya `CHECK` kısıtı daha esnektir.
+
+---
+
+## 2. `Range` Tipleri ve `EXCLUDE USING gist`
+
+`int4range`, `daterange` ve `tstzrange` tipleri başlangıç-bitiş sınırlarını tek değerde tutar (`[)` varsayılanı: alt sınır dahil, üst sınır hariç; `empty` boş aralık desteği). `btree_gist` eklentisiyle birlikte `EXCLUDE USING gist` tanımlandığında çakışan zaman aralıkları veritabanı seviyesinde atomik olarak reddedilir.
+
+---
+
+## 3. Laboratuvar: JSONB GIN Hızlandırma ve Range Çakışma Engeli
+
+`postgres:18-alpine` üzerinde 200.000 satırlık `events_json` tablosu ve `room_bookings` rezervasyon tablosuyla yapılan testler:
+
+### Test 1: GIN İndeksi Yokken vs Varken `JSONB @>` Sorgusu
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM events_json WHERE doc @> '{"service": "billing", "code": 20}';
+
+CREATE INDEX idx_events_doc_gin ON events_json USING gin (doc jsonb_path_ops);
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM events_json WHERE doc @> '{"service": "billing", "code": 20}';
+```
+
+Gerçek Çıktılar:
+```text
+-- GIN İndeksi YOKKEN:
+ Seq Scan on events_json  (actual time=0.015..51.024 rows=2000.00 loops=1)
+   Rows Removed by Filter: 198000
+   Buffers: shared hit=2667
+ Execution Time: 51.185 ms
+
+-- GIN (jsonb_path_ops) VARKEN:
+ Bitmap Heap Scan on events_json  (actual time=2.169..4.211 rows=2000.00 loops=1)
+   Heap Blocks: exact=2000
+   Buffers: shared hit=2012
+   ->  Bitmap Index Scan on idx_events_doc_gin  (actual time=1.627..1.627 rows=2000.00 loops=1)
+ Execution Time: 4.430 ms
+```
+
+### Test 2: `tstzrange` + `EXCLUDE USING gist` Çakışma Kontrolü
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE room_bookings (
+    room_id INT NOT NULL,
+    during TSTZRANGE NOT NULL,
+    EXCLUDE USING gist (room_id WITH =, during WITH &&)
+);
+
+INSERT INTO room_bookings VALUES (101, '[2026-12-15 14:00+00, 2026-12-17 11:00+00)');
+INSERT INTO room_bookings VALUES (101, '[2026-12-16 10:00+00, 2026-12-18 11:00+00)');
+```
+
+Gerçek Çıktı:
+```text
+ERROR:  conflicting key value violates exclusion constraint "room_bookings_room_id_during_excl"
+DETAIL:  Key (room_id, during)=(101, ["2026-12-16 10:00:00+00","2026-12-18 11:00:00+00")) conflicts with existing key (room_id, during)=(101, ["2026-12-15 14:00:00+00","2026-12-17 11:00:00+00")).
+```
+Bu sayede aynı odaya eşzamanlı iki farklı transaction'dan gelen çakışan rezervasyonlar uygulama kilidine ihtiyaç duymadan reddedilir.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: JSON Types (Chapter 8.14)",
+      url: "https://www.postgresql.org/docs/current/datatype-json.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Range Types (Chapter 8.17)",
+      url: "https://www.postgresql.org/docs/current/rangetypes.html"
+    },
+    {
+      title: "PostgreSQL Documentation: btree_gist Extension",
+      url: "https://www.postgresql.org/docs/current/btree-gist.html"
+    }
+  ]}
+/>

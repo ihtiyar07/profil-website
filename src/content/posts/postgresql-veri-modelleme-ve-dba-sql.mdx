@@ -1,0 +1,69 @@
+---
+title: "PostgreSQL Veri Modelleme ve DBA SQL Mimarisi"
+slug: "postgresql-veri-modelleme-ve-dba-sql"
+date: "2026-12-14"
+lang: "tr"
+summary: "Veri tipi seçimi, constraint ve FK performansı, zero-downtime schema migration, JSONB/Range tipleri, Declarative Partitioning ve postgres_fdw mimarisi."
+tags: ["PostgreSQL", "Veri Modelleme", "Partitioning", "Constraint", "Mimari"]
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Veri modelleme kararları yalnızca depolama alanını belirlemez; sorgu planlarını, eşzamanlılık kilitlerini, `VACUUM` bakım maliyetini ve canlı şema değişikliklerinin (`ALTER TABLE`) kesinti riskini doğrudan şekillendirir.
+
+Bu rehber dizisi; tamsayı/metin/zaman/`UUID` seçimlerinden `PK`/`FK` performansına, `Materialized View` ve `Schema Migration` kilit yönetiminden `JSONB`/`Range` tiplerine, `Declarative Partitioning` ve `postgres_fdw` stratejilerine kadar DBA perspektifinden veri modelleme pratiklerini ele alır.
+
+---
+
+## 1. Veri Modelleme Kararlarının Sistem Etkisi
+
+<Mermaid
+  title="1. Şema Tasarımından Production Operasyonuna Etki Zinciri"
+  ariaLabel="Veri tipleri, constraintler ve partitioning kararlarının depolama, kilit ve bakıma etkisi"
+  code={`
+flowchart LR
+    Model["Şema & Veri Tipi Kararı"] --> Storage["Depolama & TOAST<br/>(Index Boyutu, B-Tree Yerelliği)"]
+    Model --> Lock["Bütünlük & Kilitler<br/>(FK İndeksi, Migration Lock)"]
+    Model --> Maint["Bakım & Arşivleme<br/>(Partition Pruning, DETACH)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef mem fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef storage fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class Model primary
+    class Storage,Maint mem
+    class Lock storage
+`}
+  summarySteps={[
+    "1. Veri tipi ve indeks kararları B-Tree yoğunluğunu, TOAST kullanımını ve cache verimliliğini etkiler.",
+    "2. Constraint ve Foreign Key eksikleri parent DELETE/UPDATE anında kilit ve tarama maliyetine dönüşür.",
+    "3. Büyük tablolarda Declarative Partitioning, veri silme/arşivleme maliyetini DELETE+VACUUM'dan DROP/DETACH seviyesine indirir."
+  ]}
+/>
+
+---
+
+## 2. Rehber Alt Konuları ve Laboratuvar Modülleri
+
+1. **[Veri Tipleri & Depolama](/posts/postgresql-veri-tipleri-ve-depolama-maliyeti):** `smallint`/`integer`/`bigint`, `text` vs `varchar`, `timestamptz`, `numeric`, `IDENTITY` vs `SERIAL` ve `UUIDv4` vs PG18 `UUIDv7` indeks yoğunluğu testi.
+2. **[Constraint, Trigger & Migration](/posts/postgresql-constraint-trigger-view-ve-migration):** `FK` eksik indeks maliyeti, `REFRESH MATERIALIZED VIEW CONCURRENTLY`, `Function` vs `Procedure`, `Event Trigger` ve Expand-Contract zero-downtime `NOT NULL` migration.
+3. **[JSONB, Array, Enum & Range](/posts/postgresql-jsonb-array-enum-ve-range-tipleri):** JSONB operatörleri ve TOAST/MVCC maliyeti, GIN hızlandırma, `ENUM` migration sınırları ve `tstzrange` + `EXCLUDE USING gist` çakışma kontrolü.
+4. **[Declarative Partitioning](/posts/postgresql-declarative-partitioning-ve-bakim):** `RANGE`/`LIST`/`HASH`, Partition Pruning (`Subplans Removed`), global unique kısıtı, `ON ONLY` + `ATTACH` index ve `DETACH CONCURRENTLY`.
+5. **[Partition-Wise & postgres_fdw](/posts/postgresql-partitionwise-inheritance-ve-fdw):** `enable_partitionwise_join`/`aggregate` maliyet dengesi, eski Table Inheritance farkı ve `postgres_fdw` `Remote SQL` pushdown.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Data Types (Chapter 8)",
+      url: "https://www.postgresql.org/docs/current/datatype.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Table Partitioning (Chapter 5.12)",
+      url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Constraints (Chapter 5.5)",
+      url: "https://www.postgresql.org/docs/current/ddl-constraints.html"
+    }
+  ]}
+/>

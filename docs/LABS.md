@@ -370,6 +370,28 @@ docker rm -f -v pg-lab-planner
 
 ---
 
+### Senaryo L: Veri Modelleme (`UUIDv4` vs PG18 `UUIDv7`, `Range EXCLUDE`, `Partition Pruning`)
+
+```bash
+docker run --rm -i postgres:18-alpine sh -c '
+  su postgres -c "initdb -D /tmp/pgdata >/dev/null && pg_ctl -D /tmp/pgdata start -w >/dev/null"
+  psql -U postgres -c "
+    CREATE EXTENSION pgstattuple;
+    CREATE EXTENSION btree_gist;
+
+    -- 1. UUIDv4 vs PG18 UUIDv7 leaf density:
+    CREATE TABLE t_u4 (id UUID PRIMARY KEY); CREATE TABLE t_u7 (id UUID PRIMARY KEY);
+    INSERT INTO t_u4 SELECT gen_random_uuid() FROM generate_series(1, 200000);
+    INSERT INTO t_u7 SELECT uuidv7() FROM generate_series(1, 200000);
+    SELECT '\''u4'\'', (pgstatindex('\''t_u4_pkey'\'')).avg_leaf_density, (pgstatindex('\''t_u4_pkey'\'')).leaf_fragmentation
+    UNION ALL
+    SELECT '\''u7'\'', (pgstatindex('\''t_u7_pkey'\'')).avg_leaf_density, (pgstatindex('\''t_u7_pkey'\'')).leaf_fragmentation;
+  "
+'
+```
+
+---
+
 ## 4. Test Sonu Zorunlu Temizlik Protokolü
 
 Her test seansı bittikten sonra aşağıdaki komut çalıştırılarak sistemde artık kalmadığı teyit edilmelidir:

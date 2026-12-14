@@ -1,0 +1,92 @@
+---
+title: "Constraint, Foreign Key, Trigger, Materialized View ve Schema Migration"
+slug: "postgresql-constraint-trigger-view-ve-migration"
+date: "2026-12-14"
+lang: "tr"
+summary: "PK/UNIQUE/FK performans ilişkisi, Materialized View CONCURRENTLY kilitleri, Function vs Procedure, Event Trigger ve Expand-Contract zero-downtime migration."
+tags: ["PostgreSQL", "Constraint", "Foreign Key", "Migration", "Materialized View", "Laboratuvar"]
+parent: "postgresql-veri-modelleme-ve-dba-sql"
+order: 2
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Veritabanı seviyesindeki kısıtlar (`CONSTRAINT`), görünümler (`Materialized View`) ve şema değişiklikleri (`ALTER TABLE`) hem veri bütünlüğünü korur hem de üretim ortamında kilit yönetimi gerektirir.
+
+---
+
+## 1. Constraint'ler ve Foreign Key Performans İlişkisi
+
+- **`PRIMARY KEY` / `UNIQUE`:** Otomatik `B-Tree` unique indeks oluşturur. PG15+ ile gelen `UNIQUE NULLS NOT DISTINCT` birden fazla `NULL` kaydını engeller.
+- **`FOREIGN KEY` ve Eksik İndeks Maliyeti:** FK, referans verilen (`parent`) tabloda `PK`/`UNIQUE` gerektirir; ancak referans veren (`child`) tablonun FK kolonuna **otomatik indeks oluşturmaz**. Child'da indeks yoksa parent üzerinde yapılan `DELETE` (`ON DELETE CASCADE`, `RESTRICT`, `SET NULL`) veya `PK` `UPDATE` işlemleri child tabloda her satır için `Seq Scan` tetikler ([Index & Constraint İlişkisi](/posts/postgresql-index-ve-constraint-iliskisi) laboratuvarında 437x fark ölçülmüştür).
+
+---
+
+## 2. Materialized View, Trigger ve Function vs Procedure
+
+- **`REFRESH MATERIALIZED VIEW`:** Varsayılan yenileme `AccessExclusiveLock` alır ve **okuma (`SELECT`) sorgularını da engeller**. `CONCURRENTLY` seçeneği ise okumaları engellemez ancak `UNIQUE` indeks şartı vardır ve yazma/diğer refresh işlemlerini engelleyen `ExclusiveLock` alır (yani tamamen kilitsiz değildir).
+- **`Trigger` & `Event Trigger`:** Satır bazlı (`FOR EACH ROW`) trigger yüksek hacimde maliyetlidir; toplu işlemlerde `FOR EACH STATEMENT` (`REFERENCING NEW TABLE`) tercih edilmelidir. `Event Trigger` ise `DDL` (`sql_drop`, `ddl_command_end`) olaylarını yakalayıp üretim tablolarının yanlışlıkla silinmesini engelleyebilir.
+- **`Function` vs `Procedure`:** `FUNCTION` tek bir transaction içinde çalışır ve `COMMIT`/`ROLLBACK` yapamaz. `PROCEDURE` (`CALL`) ise kendi içinde ara `COMMIT` / `ROLLBACK` yönetebilir (ancak aktif bir dış transaction bloğundan veya `EXCEPTION` bloğu içinden çağrıldığında transaction sonlandıramaz).
+
+---
+
+## 3. Production Schema Migration ve DDL Kilit Yönetimi
+
+Büyük bir tabloda `ALTER TABLE ... ALTER COLUMN ... TYPE` veya doğrudan `SET NOT NULL` çalıştırmak `AccessExclusiveLock` ile tüm trafiği durdurur ve `Lock Queue Starvation` yaratır:
+- **`lock_timeout` & `statement_timeout`:** Her migration oturumunun başında kısa bir `lock_timeout = '2s'` tanımlanmalıdır.
+- **`NOT VALID` + `VALIDATE CONSTRAINT`:** Yeni `CHECK` veya `FK` eklerken önce `NOT VALID` ile hızlıca metadata eklenir, ardından daha düşük kilitli (`ShareUpdateExclusiveLock`) `VALIDATE CONSTRAINT` çalıştırılır (tamamen kilitsiz değildir ama okuma/yazmayı kesmez).
+- **Sıfır Kesintili `NOT NULL` (PG12+):** Doğrudan `SET NOT NULL` yerine önce `CHECK (col IS NOT NULL) NOT VALID` + `VALIDATE` yapılır; ardından `SET NOT NULL` çalıştırıldığında PostgreSQL mevcut geçerli `CHECK` kısıtını görüp tabloyu tekrar taramadan kilidi anında bırakır.
+- **Expand-Contract Kalıbı:** Kolon tipi değişimi veya bölünmesi gereken durumlarda yeni kolon eklenir (`Expand`), çift yazma ile veri doldurulur, uygulama geçirilir ve eski kolon silinir (`Contract`).
+
+---
+
+## 4. Laboratuvar: Zero-Downtime `NOT NULL` ve `Event Trigger`
+
+`postgres:18-alpine` üzerinde doğrulanan migration ve `DROP TABLE` koruma adımları:
+
+```sql
+CREATE TABLE mig_demo (id INT PRIMARY KEY, note TEXT);
+INSERT INTO mig_demo VALUES (1, 'ok'), (2, 'ok2');
+
+-- 1. Tabloyu kilitlemeden NOT NULL ekleme (PG12+):
+ALTER TABLE mig_demo ADD CONSTRAINT chk_note_nn CHECK (note IS NOT NULL) NOT VALID;
+ALTER TABLE mig_demo VALIDATE CONSTRAINT chk_note_nn;
+ALTER TABLE mig_demo ALTER COLUMN note SET NOT NULL;
+ALTER TABLE mig_demo DROP CONSTRAINT chk_note_nn;
+
+-- 2. Event Trigger ile DROP TABLE engelleme:
+CREATE OR REPLACE FUNCTION block_drop_table() RETURNS event_trigger AS $$
+DECLARE obj RECORD;
+BEGIN
+    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP
+        IF obj.object_type = 'table' AND obj.object_name = 'mig_demo' THEN
+            RAISE EXCEPTION 'Production koruma: % tablosu silinemez!', obj.object_name;
+        END IF;
+    END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+CREATE EVENT TRIGGER trg_block_drop ON sql_drop EXECUTE FUNCTION block_drop_table();
+```
+
+`DROP TABLE mig_demo;` çalıştırıldığında alınan gerçek çıktı:
+```text
+ERROR:  Production koruma: mig_demo tablosu silinemez!
+CONTEXT:  PL/pgSQL function block_drop_table() line 6 at RAISE
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: REFRESH MATERIALIZED VIEW",
+      url: "https://www.postgresql.org/docs/current/sql-refreshmaterializedview.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Event Triggers (Chapter 38)",
+      url: "https://www.postgresql.org/docs/current/event-triggers.html"
+    },
+    {
+      title: "PostgreSQL Documentation: ALTER TABLE — VALIDATE CONSTRAINT",
+      url: "https://www.postgresql.org/docs/current/sql-altertable.html"
+    }
+  ]}
+/>

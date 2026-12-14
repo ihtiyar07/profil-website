@@ -1,0 +1,117 @@
+---
+title: "İleri Ölçek Partitioning, Inheritance ve postgres_fdw"
+slug: "postgresql-partitionwise-inheritance-ve-fdw"
+date: "2026-12-14"
+lang: "tr"
+summary: "enable_partitionwise_join ve enable_partitionwise_aggregate çalışma koşulları, eski Table Inheritance farkı ve postgres_fdw ile uzak sorgu pushdown analizi."
+tags: ["PostgreSQL", "Partitioning", "postgres_fdw", "Inheritance", "Laboratuvar"]
+parent: "postgresql-veri-modelleme-ve-dba-sql"
+order: 5
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Çok büyük ölçekli analitik tablolarda ve birden fazla PostgreSQL sunucusuna dağılmış verilerde, **Partition-wise** yürütme ve **Foreign Data Wrapper (`postgres_fdw`)** kritik rol oynar.
+
+---
+
+## 1. Partition-Wise Join & Aggregate
+
+Varsayılan olarak `enable_partitionwise_join = off` ve `enable_partitionwise_aggregate = off` gelir. Bunun nedeni bu özelliklerin zararlı olması değil, yüzlerce partition bulunan sistemlerde her partition için ayrı Join/HashAggregate planlamasının **planlama süresini (`Planning Time`) ve bellek tüketimini** artırabilmesidir.
+
+- **Partition-Wise Join Koşulu:** İki partitioned tablonun partition şemaları (aralık sınırları veya hash kova sayısı) ve Join anahtarları birebir uyumlu olmalıdır; bu durumda tüm tabloyu birleştirmek yerine `A_part1 ⋈ B_part1`, `A_part2 ⋈ B_part2` şeklinde küçük parçalar eşleştirilir.
+- **Partition-Wise Aggregate:** `GROUP BY` ifadesi partition key'i içeriyorsa her partition kendi içinde kısmi veya tam gruplamayı tamamlar; büyük `HashAggregate` tablolarının tek seferde `work_mem` dışına taşmasını önler.
+
+### Table Inheritance (Kalıtım) vs Declarative Partitioning
+PostgreSQL 10 öncesinde partitioning `INHERITS` ve `INSERT` trigger'ları ile yapılırdı. Bugün yeni projelerde declarative partitioning kullanılır; eski Inheritance yalnızca alt tabloların birbirinden farklı ek sütunlara sahip olması gereken çok nadir modellerde tercih edilir.
+
+---
+
+## 2. `postgres_fdw` ve Uzak Sorgu Pushdown
+
+`postgres_fdw`, uzak bir PostgreSQL veritabanındaki tabloları yerel tablo gibi sorgulamayı sağlar:
+- **`IMPORT FOREIGN SCHEMA`:** Uzak şemadaki tüm tabloları tek komutla yerel veritabanına tanıtır.
+- **`use_remote_estimate 'true'`:** Planner'ın uzak tablo için yerel varsayımlar yerine uzak sunucudan gerçek maliyet/istatistik tahmini almasını sağlar.
+- **`fetch_size`:** Uzak sunucudan tek ağ gidiş-gelişinde çekilecek satır sayısıdır (varsayılan `100`; büyük analitik çekimlerde `1000`–`5000` ağ gecikmesini düşürür).
+- **Pushdown Sınırı:** `WHERE`, `ORDER BY`, `LIMIT`, `JOIN` ve basit `Aggregate` (`count`, `sum`) işlemleri uzak sunucudaki indekslere devredilebilir (**Remote SQL**). Ancak yerel bir fonksiyon veya uyumsuz collation kullanılırsa tüm veri ağdan çekilip yerelde filtrelenir.
+
+<Mermaid
+  title="1. postgres_fdw Pushdown vs Yerel Çekim Akışı"
+  ariaLabel="Uyumlu filtre ve aggregate işlemlerinin Remote SQL ile uzak sunucuya itilmesi"
+  code={`
+flowchart LR
+    Q["Yerel Sorgu<br/>SELECT count(*) FROM fdw_t WHERE id > ..."] --> FDW["postgres_fdw Planner"]
+    FDW -->|"Pushdown Başarılı"| Remote["Uzak Sunucu (Remote SQL)<br/>Uzak İndeks + Count Çalışır"]
+    Remote -->|"Yalnızca 1 Satır Döner"| Local["Yerel Sonuç"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Q,FDW primary
+    class Remote,Local fast
+`}
+  summarySteps={[
+    "1. Remote SQL pushdown başarılı olduğunda filtreleme ve aggregate uzak sunucunun indeksleri kullanılarak orada yapılır.",
+    "2. EXPLAIN (ANALYZE, VERBOSE) çıktısındaki Remote SQL satırı tam olarak karşı tarafa ne gönderildiğini gösterir."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: `Partitionwise Aggregate` ve `postgres_fdw` Pushdown
+
+`postgres:18-alpine` üzerinde 150.000 satırlık `sales_p` (`LIST` partition) ve 300.000 satırlık `fdw_t_uuid7` (`postgres_fdw`) tablolarıyla alınan gerçek çıktılar:
+
+### Test 1: `enable_partitionwise_aggregate = off` vs `on`
+```sql
+SET enable_partitionwise_aggregate = off;
+EXPLAIN (ANALYZE, BUFFERS) SELECT region, sum(amount) FROM sales_p GROUP BY region;
+
+SET enable_partitionwise_aggregate = on;
+EXPLAIN (ANALYZE, BUFFERS) SELECT region, sum(amount) FROM sales_p GROUP BY region;
+```
+
+Gerçek Plan Farkı:
+```text
+-- off (Tüm partitionlar Parallel Append ile toplanıp tek bir Finalize GroupAggregate'e gider):
+ Finalize GroupAggregate -> Gather Merge -> Sort -> Partial HashAggregate -> Parallel Append
+
+-- on (Her partition kendi HashAggregate düğümünü çalıştırır):
+ Append
+   -> HashAggregate -> Seq Scan on sales_eu
+   -> HashAggregate -> Seq Scan on sales_tr
+   -> HashAggregate -> Seq Scan on sales_us
+```
+
+### Test 2: `postgres_fdw` `EXPLAIN (ANALYZE, VERBOSE)`
+```sql
+EXPLAIN (ANALYZE, VERBOSE)
+SELECT count(*) FROM fdw_t_uuid7 WHERE id > '01900000-0000-7000-0000-000000000000'::uuid;
+```
+
+Gerçek Çıktı:
+```text
+ Foreign Scan  (cost=6385.22..6385.44 rows=1 width=8) (actual time=40.844..40.848 rows=1.00 loops=1)
+   Output: (count(*))
+   Relations: Aggregate on (public.fdw_t_uuid7)
+   Remote SQL: SELECT count(*) FROM public.t_uuid7 WHERE ((id > '01900000-0000-7000-0000-000000000000'))
+ Execution Time: 41.376 ms
+```
+`Remote SQL` satırı, hem `WHERE` filtresinin hem de `count(*)` toplamasının uzak sunucuya itildiğini ve ağ üzerinden yalnızca tek bir sonuç satırının taşındığını kanıtlar.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: postgres_fdw",
+      url: "https://www.postgresql.org/docs/current/postgres-fdw.html"
+    },
+    {
+      title: "PostgreSQL Documentation: enable_partitionwise_join / aggregate",
+      url: "https://www.postgresql.org/docs/current/runtime-config-query.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Inheritance (Chapter 5.11)",
+      url: "https://www.postgresql.org/docs/current/ddl-inherit.html"
+    }
+  ]}
+/>

@@ -1,0 +1,81 @@
+---
+title: "Veri Tipleri Seçimi ve Depolama Maliyeti: UUIDv7, timestamptz, numeric"
+slug: "postgresql-veri-tipleri-ve-depolama-maliyeti"
+date: "2026-12-14"
+lang: "tr"
+summary: "smallint/int/bigint, text vs varchar, timestamptz, numeric, IDENTITY vs SERIAL ve PG18 uuidv7() vs uuidv4() B-Tree leaf density karşılaştırması."
+tags: ["PostgreSQL", "Veri Tipleri", "UUIDv7", "Depolama", "Laboratuvar"]
+parent: "postgresql-veri-modelleme-ve-dba-sql"
+order: 1
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Tablodaki her satırın genişliği, hizalama (alignment padding) kuralları ve B-Tree indekslerindeki ekleme deseni doğrudan seçilen veri tiplerine bağlıdır.
+
+---
+
+## 1. Temel Veri Tipleri ve Seçim Kriterleri
+
+### Tamsayılar ve `boolean`
+| Tip | Boyut | Aralık / Kullanım |
+| :--- | :--- | :--- |
+| **`boolean`** | 1 bayt | Durum bayrakları (`true`/`false`/`NULL`) |
+| **`smallint`** | 2 bayt | `-32.768` .. `+32.767` (küçük enum kodları, yıl, adet) |
+| **`integer`** | 4 bayt | `~±2.14 milyar` (orta ölçekli lookup ID'leri) |
+| **`bigint`** | 8 bayt | `~±9.22 × 10¹⁸` (yüksek hacimli tablo PK'ları için güvenli standart) |
+
+### Metin: `text` vs `varchar(n)` vs `char(n)`
+PostgreSQL'de `text` ve `varchar(n)` fiziksel depolama açısından temelde aynıdır (`varlena` yapısı); `varchar(n)` yalnızca ek uzunluk kontrolü uygular ve performans avantajı sağlamaz. `char(n)` ise eksik karakterleri boşlukla doldurduğu için depolama israfına ve karşılaştırma hatalarına yol açar; kullanılmamalıdır.
+
+### Zaman ve Sayısal Hassasiyet
+- **`timestamptz` vs `timestamp`:** `timestamptz`, saat diliminden bağımsız mutlak bir zaman anını (epoch tabanlı) saklar ve veritabanı bunu istemcinin oturum `TimeZone` ayarına göre gösterir. Zaman bilgisi tutan tüm sütunlarda `timestamptz` kullanılmalıdır.
+- **`numeric` vs `double precision`:** `numeric` kesin ondalık hesaplar (finans, para tutarı) için uygundur ancak CPU ve depolama maliyeti `double precision` (8 bayt IEEE 754 yaklaşık değer) veya `bigint` (kuruş cinsinden saklama) tiplerine göre daha yüksektir.
+
+### `IDENTITY` vs `SERIAL` ve `UUIDv4` vs PG18 `uuidv7()`
+- **`GENERATED ALWAYS AS IDENTITY`:** SQL standardına uygundur, sequence yetkileri tabloya bağlıdır. `SERIAL` ise arka planda ayrı bir sequence oluşturur ve yetki/sahiplik yönetiminde sorun çıkarabilir.
+- **`UUIDv4` (`gen_random_uuid()`) vs PG18 `uuidv7()`:** `UUIDv4` tamamen rastgele olduğu için büyük B-Tree indekslerinde sayfa bölünmelerini (page split) ve fragmentation'ı artırabilir. **PostgreSQL 18** ile yerleşik gelen `uuidv7()` ise başlangıcında zaman damgası taşıdığı için ekleme yerelliğini iyileştirir; ancak *zaman bilgisini dışarı sızdırabileceği* (oluşturulma zamanı tahmini) ve her iş yükünde otomatik olarak daha hızlı olmayacağı unutulmamalıdır.
+
+---
+
+## 2. Laboratuvar: `UUIDv4` vs PG18 `UUIDv7` (300K Satır)
+
+`postgres:18-alpine` üzerinde aynı satır sayısı (`300.000`), aynı `fillfactor` ve aynı `PRIMARY KEY` B-Tree indeks tanımıyla yapılan karşılaştırma:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+
+CREATE TABLE t_uuid4 (id UUID PRIMARY KEY, payload TEXT);
+CREATE TABLE t_uuid7 (id UUID PRIMARY KEY, payload TEXT);
+
+INSERT INTO t_uuid4 SELECT gen_random_uuid(), repeat('a', 40) FROM generate_series(1, 300000);
+INSERT INTO t_uuid7 SELECT uuidv7(), repeat('a', 40) FROM generate_series(1, 300000);
+VACUUM ANALYZE t_uuid4, t_uuid7;
+```
+
+Gerçek Ölçüm Çıktısı:
+```text
+ kind  | table_sz | idx_sz  | avg_leaf_density | leaf_fragmentation 
+-------+----------+---------+------------------+--------------------
+ uuid4 | 27 MB    | 11 MB   |            74.21 |              49.75
+ uuid7 | 27 MB    | 9264 kB |            89.95 |                  0
+```
+- **Ekleme Süresi:** `uuid4` `1712.6 ms` sürerken `uuid7` `1312.3 ms` sürdü.
+- **İndeks Yoğunluğu:** Aynı `27 MB` tablo verisi için `uuidv7()` indeksi %16 daha küçük (`9264 kB` vs `11 MB`) ve sıfır yaprak parçalanmasıyla (`0%` vs `%49.75`) oluştu.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: UUID Type and uuidv7()",
+      url: "https://www.postgresql.org/docs/current/functions-uuid.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Character Types (text vs varchar)",
+      url: "https://www.postgresql.org/docs/current/datatype-character.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Date/Time Types (timestamptz)",
+      url: "https://www.postgresql.org/docs/current/datatype-datetime.html"
+    }
+  ]}
+/>

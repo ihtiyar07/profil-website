@@ -1,0 +1,109 @@
+---
+title: "Declarative Partitioning, Pruning, Partition Index ve Bakım"
+slug: "postgresql-declarative-partitioning-ve-bakim"
+date: "2026-12-14"
+lang: "tr"
+summary: "RANGE/LIST/HASH partitioning, Partition Pruning kırılma nedenleri, global unique index sınırı, ON ONLY + ATTACH index ve DETACH CONCURRENTLY."
+tags: ["PostgreSQL", "Partitioning", "Pruning", "Index", "Bakım", "Laboratuvar"]
+parent: "postgresql-veri-modelleme-ve-dba-sql"
+order: 4
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Tablo boyutu yüz milyonlarca satıra ulaştığında tekil B-Tree indeksleri belleğe sığmaz ve `DELETE` + `VACUUM` ile eski veriyi temizlemek ağır I/O yaratır. **Declarative Partitioning**, mantıksal olarak tek bir tabloyu fiziksel olarak bağımsız alt tablolara (partition'lara) böler; ancak `VACUUM` ihtiyacını ortadan kaldırmaz, yalnızca veri saklama/arşivleme maliyetini düşürür.
+
+---
+
+## 1. Partition Stratejisi, Kısıtlar ve Bakım
+
+- **Partition Key Seçimi:** Sorgulardaki en sık `WHERE` filtresiyle ve retention (saklama) politikasıyla uyumlu olmalıdır (`RANGE` tarih/ID, `LIST` bölge/tenant, `HASH` eşit dağıtım).
+- **Aşırı Partition Sayısı:** Binlerce partition oluşturmak katalog boyutunu ve sorgu planlama süresini (`Planning Time`) ciddi şekilde artırır.
+- **`DEFAULT` Partition Tuzağı:** Eşleşmeyen kayıtları yakalar; ancak ileride yeni bir spesifik partition eklemek istediğinizde `DEFAULT` partition'ın tamamı taranıp kilitlenir (yeni aralığa ait veri varsa ekleme reddedilir).
+- **Global Unique Index Sınırı:** PostgreSQL partitioned tablolarda global unique index sağlamaz; her **`PRIMARY KEY` ve `UNIQUE` constraint mutlaka partition key'i içermelidir**.
+- **Sıfır Kesintili İndeksleme (`ON ONLY` + `ATTACH`):** Parent üzerinde `CREATE INDEX` tüm child'ları kilitler. Üretimde önce `CREATE INDEX idx ON ONLY parent (col);` ile metadata açılır, her child'da `CREATE INDEX CONCURRENTLY` çalıştırılır ve `ALTER INDEX idx ATTACH PARTITION child_idx;` ile bağlanır.
+- **Retention (`DETACH CONCURRENTLY`):** PG14+ ile `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` eski partition'ı trafiği kesmeden ayırır (transaction bloğu içinde çalışmaz ve eski aktif sorguların bitmesini bekleyen *pending detach* fazı içerir).
+
+<Mermaid
+  title="1. Partition Pruning ve Sıfır Kesintili Partition İndeksleme"
+  ariaLabel="WHERE koşulunun partition key ile eşleştiğinde yalnızca ilgili partition'ı taraması"
+  code={`
+flowchart LR
+    Q["WHERE created_at >= '2026-11-01'<br/>AND created_at < '2026-12-01'"] --> Prune{"Partition Pruning"}
+    Prune -->|"Atlandı"| P10["logs_2026_10"]
+    Prune -->|"Tarandı"| P11["logs_2026_11"]
+    Prune -->|"Atlandı"| P12["logs_2026_12"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef skip fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#78716C
+
+    class Q,Prune primary
+    class P11 fast
+    class P10,P12 skip
+`}
+  summarySteps={[
+    "1. Partition key doğrudan aralık koşuluyla karşılaştırıldığında planner diğer partition'ları plan dışında bırakır.",
+    "2. Partition key fonksiyonla sarmalanırsa (ör. date_trunc) pruning devre dışı kalır ve tüm partition'lar taranır."
+  ]}
+/>
+
+---
+
+## 2. Laboratuvar: Partition Pruning Kırılması ve `ON ONLY` İndeks Akışı
+
+`postgres:18-alpine` üzerinde 120.000 satırlık 3 aylık `logs_part` tablosu (`logs_2026_10`, `logs_2026_11`, `logs_2026_12`) ile test edilmiştir:
+
+### Adım 1: `ON ONLY` + `ATTACH PARTITION` İndeksleme
+```sql
+CREATE INDEX idx_logs_created ON ONLY logs_part (created_at);
+CREATE INDEX idx_logs_2026_10_c ON logs_2026_10 (created_at);
+CREATE INDEX idx_logs_2026_11_c ON logs_2026_11 (created_at);
+CREATE INDEX idx_logs_2026_12_c ON logs_2026_12 (created_at);
+ALTER INDEX idx_logs_created ATTACH PARTITION idx_logs_2026_10_c;
+ALTER INDEX idx_logs_created ATTACH PARTITION idx_logs_2026_11_c;
+ALTER INDEX idx_logs_created ATTACH PARTITION idx_logs_2026_12_c;
+```
+
+### Adım 2: Pruning Çalışmayan vs Çalışan Sorgu
+```sql
+-- 1. Fonksiyon sarmalama (date_trunc) nedeniyle pruning bozuldu:
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM logs_part WHERE date_trunc('month', created_at) = TIMESTAMPTZ '2026-11-01 00:00:00+00';
+
+-- 2. Doğrudan aralık filtresi (yalnızca logs_2026_11 taranır):
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM logs_part WHERE created_at >= TIMESTAMPTZ '2026-11-01 00:00:00+00' AND created_at < TIMESTAMPTZ '2026-12-01 00:00:00+00';
+```
+
+Gerçek Çıktılar:
+```text
+-- Pruning ÇALIŞMAYAN (3 partition birden tarandı):
+ Append  (actual time=6.996..23.604 rows=43200.00 loops=1)
+   -> Seq Scan on logs_2026_10 (Buffers: 328)
+   -> Seq Scan on logs_2026_11 (Buffers: 318)
+   -> Seq Scan on logs_2026_12 (Buffers: 237)
+ Execution Time: 25.912 ms
+
+-- Pruning ÇALIŞAN (sadece hedef partition tarandı):
+ Seq Scan on logs_2026_11 logs_part  (actual time=0.006..3.616 rows=43200.00 loops=1)
+   Buffers: shared hit=318
+ Execution Time: 5.875 ms
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Table Partitioning (Chapter 5.12)",
+      url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    },
+    {
+      title: "PostgreSQL Documentation: ALTER TABLE — DETACH PARTITION CONCURRENTLY",
+      url: "https://www.postgresql.org/docs/current/sql-altertable.html"
+    },
+    {
+      title: "PostgreSQL Documentation: CREATE INDEX — Partitioned Tables",
+      url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    }
+  ]}
+/>

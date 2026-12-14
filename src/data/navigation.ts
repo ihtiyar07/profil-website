@@ -162,6 +162,36 @@ export const navSections: NavSection[] = [
             href: '/posts/postgresql-autovacuum-engelleyicileri-ve-multixact'
           }
         ]
+      },
+      {
+        title: "Index'ler & Erişim Yolları",
+        href: '/posts/postgresql-index-mimarisi-ve-turleri',
+        children: [
+          {
+            title: 'B-Tree & Sorgu Desenleri',
+            href: '/posts/postgresql-btree-ic-yapisi-ve-sorgu-desenleri'
+          },
+          {
+            title: 'Partial, Covering & Expression',
+            href: '/posts/postgresql-partial-covering-ve-expression-indexler'
+          },
+          {
+            title: 'GIN, GiST, BRIN & Hash',
+            href: '/posts/postgresql-gin-gist-brin-ve-hash-indexler'
+          },
+          {
+            title: 'Index Kullanımı & Duplicate',
+            href: '/posts/postgresql-index-kullanim-analizi-ve-duplicate-tespiti'
+          },
+          {
+            title: 'CONCURRENTLY, Bloat & amcheck',
+            href: '/posts/postgresql-concurrently-index-bloat-ve-amcheck'
+          },
+          {
+            title: 'Index & Constraint İlişkisi',
+            href: '/posts/postgresql-index-ve-constraint-iliskisi'
+          }
+        ]
       }
     ]
   },

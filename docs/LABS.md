@@ -295,6 +295,53 @@ docker run --rm -it postgres:18-alpine sh -c '
 
 ---
 
+### Senaryo J: Index Türleri, Bloat (`pgstatindex`), `REINDEX CONCURRENTLY` ve `amcheck`
+
+```bash
+docker run --rm -i postgres:18-alpine sh -c '
+  su postgres -c "initdb -D /tmp/pgdata >/dev/null && pg_ctl -D /tmp/pgdata start -w >/dev/null"
+  psql -U postgres -c "
+    CREATE EXTENSION pageinspect;
+    CREATE EXTENSION pgstattuple;
+    CREATE EXTENSION amcheck;
+
+    CREATE TABLE orders_lab (
+      id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      customer_id INT,
+      status TEXT,
+      email TEXT,
+      created_at TIMESTAMPTZ,
+      payload JSONB
+    );
+    INSERT INTO orders_lab (customer_id, status, email, created_at, payload)
+    SELECT g % 25000, CASE WHEN g % 20 = 0 THEN '\''pending'\'' ELSE '\''completed'\'' END,
+           '\''User'\'' || g || '\''@example.com'\'',
+           TIMESTAMPTZ '\''2026-01-01 00:00:00+00'\'' + (g || '\'' seconds'\'')::interval,
+           jsonb_build_object('\''channel'\'', '\''web'\'', '\''priority'\'', g % 5)
+    FROM generate_series(1, 300000) g;
+    VACUUM ANALYZE orders_lab;
+
+    -- 1. Partial vs Full & BRIN vs B-Tree boyutlari:
+    CREATE INDEX idx_full ON orders_lab (status);
+    CREATE INDEX idx_partial ON orders_lab (customer_id, created_at) WHERE status = '\''pending'\'';
+    CREATE INDEX idx_brin ON orders_lab USING brin (created_at);
+    SELECT pg_size_pretty(pg_relation_size('\''idx_full'\'')) AS full_sz,
+           pg_size_pretty(pg_relation_size('\''idx_partial'\'')) AS partial_sz,
+           pg_size_pretty(pg_relation_size('\''idx_brin'\'')) AS brin_sz;
+
+    -- 2. Index bloat & REINDEX CONCURRENTLY + amcheck:
+    DELETE FROM orders_lab WHERE id % 10 <> 0;
+    VACUUM orders_lab;
+    SELECT index_size, avg_leaf_density FROM pgstatindex('\''idx_full'\'');
+    REINDEX INDEX CONCURRENTLY idx_full;
+    SELECT index_size, avg_leaf_density FROM pgstatindex('\''idx_full'\'');
+    SELECT bt_index_parent_check('\''idx_full'\'', heapallindexed => true);
+  "
+'
+```
+
+---
+
 ## 4. Test Sonu Zorunlu Temizlik Protokolü
 
 Her test seansı bittikten sonra aşağıdaki komut çalıştırılarak sistemde artık kalmadığı teyit edilmelidir:

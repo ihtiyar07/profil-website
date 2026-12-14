@@ -1,0 +1,132 @@
+---
+title: "GIN, GiST, SP-GiST, BRIN ve Hash İndeksler: Ne Zaman Hangisi?"
+slug: "postgresql-gin-gist-brin-ve-hash-indexler"
+date: "2026-12-14"
+lang: "tr"
+summary: "B-Tree dışındaki PostgreSQL indeks türleri: JSONB ve pg_trgm için GIN, range/geometri için GiST, dev sıralı tablolar için BRIN ve Hash indeks karşılaştırması."
+tags: ["PostgreSQL", "GIN", "GiST", "BRIN", "Hash", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 3
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+B-Tree tek değer içeren skaler sütunlarda mükemmeldir; ancak JSONB belgeleri, dizi (`array`) elemanları, coğrafi koordinatlar veya milyarlarca satırlık append-only log tablolarında ya hiç çalışmaz ya da disk ve bellek maliyetini patlatır. PostgreSQL bu noktada **GIN**, **GiST**, **SP-GiST**, **BRIN** ve **Hash** erişim yöntemlerini sunar.
+
+---
+
+## 1. İndeks Türlerinin İç Mekanizması
+
+### GIN (Generalized Inverted Index)
+Tek bir satırın içinde birden fazla aranabilir anahtar olduğunda (`JSONB`, `tsvector`, `text[]`, `pg_trgm`) kullanılır. Her anahtar için onu barındıran satırların `ctid` listesini (posting list / posting tree) tutar.
+- **Yazma Maliyeti ve `fastupdate`:** GIN güncellemesi pahalı olduğu için varsayılan olarak yeni kayıtları **Pending List** tamponunda biriktirir (`fastupdate = on`) ve liste `gin_pending_list_limit` (4MB) sınırına ulaşınca toplu boşaltır. Düşük yazma gecikmesi kritikse `fastupdate = off` tercih edilebilir.
+- **`jsonb_ops` vs `jsonb_path_ops`:** Yalnızca `@>` kapsama operatörü kullanılacaksa `jsonb_path_ops` tüm anahtar+değer yolunu tek hash olarak saklar ve indeksi yarı yarıya küçültür.
+
+### GiST ve SP-GiST (Generalized Search Tree)
+Kapsama (bounding box), mesafe (`<->`) ve çakışma (`&&`) aramaları için genelleştirilmiş ağaçlardır:
+- **GiST:** PostGIS geometrileri, `tsvector` ve `tstzrange` üzerinde `EXCLUDE USING gist` (ör. çakışan oda rezervasyonunu DB seviyesinde engelleme) için kullanılır.
+- **SP-GiST (Space-Partitioned GiST):** Quadtree/radix-tree/k-d tree gibi dengesiz uzay bölümleme ağaçlarıdır; `inet` IP blokları, metin önekleri ve telefon numaralarında etkilidir.
+
+### BRIN (Block Range Index)
+Her satırı indekslemek yerine varsayılan olarak **128 ardışık 8KB bloğun** (`pages_per_range = 128`) yalnızca `min` ve `max` değerlerini tutar. Bu nedenle tablo fiziksel olarak sıralı (`pg_stats.correlation` ~1.0) olduğunda B-Tree'nin binde biri kadar yer kaplar.
+
+<Mermaid
+  title="1. BRIN (Block Range) Özetleme Mekanizması"
+  ariaLabel="128 blokluk fiziksel aralıkların yalnızca min ve max değerlerinin BRIN indeksinde saklanması"
+  code={`
+flowchart LR
+    B1["Blok 0..127<br/>min: 01 Oca, max: 02 Oca"] --> BRIN["BRIN Özeti (24 kB)"]
+    B2["Blok 128..255<br/>min: 03 Oca, max: 04 Oca"] --> BRIN
+    Q["Sorgu: 03 Oca 00:00..02:00"] --> BRIN
+    BRIN -->|"Blok 0..127 Atla"| Skip["I/O Yapılmaz"]
+    BRIN -->|"Blok 128..255 Oku"| Scan["Bitmap Heap Scan (Lossy)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef storage fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class B1,B2 storage
+    class BRIN,Q primary
+    class Skip,Scan fast
+`}
+  summarySteps={[
+    "1. BRIN her satır için pointer tutmaz; 128 sayfalık (1MB) blok aralıklarının sadece alt-üst sınırlarını saklar.",
+    "2. Sorgu aralığı dışında kalan blok grupları hiç okunmadan atlanır; eşleşen bloklarda lossy Bitmap Heap Scan ile satırlar süzülür."
+  ]}
+/>
+
+### Hash Index
+PostgreSQL 10 öncesinde WAL-logged olmadığı için tavsiye edilmezdi; PG10+ ile tamamen crash-safe hale geldi. Yalnızca eşitlik (`=`) operatörünü destekler, sıralama/aralık yapamaz, `UNIQUE` tanımlanamaz. Çok uzun `TEXT` veya `UUID` değerlerinde B-Tree'den yaklaşık %30 daha az yer kaplar.
+
+---
+
+## 2. Laboratuvar: 300K Satırda BRIN, GIN ve Hash Ölçümleri
+
+`postgres:18-alpine` üzerinde `orders_lab` (300.000 satır) tablosunda elde edilen gerçek boyut ve plan çıktıları:
+
+### Test 1: B-Tree (`6600 kB`) vs BRIN (`24 kB`)
+```sql
+CREATE INDEX idx_orders_created_btree ON orders_lab (created_at);
+CREATE INDEX idx_orders_created_brin ON orders_lab USING brin (created_at);
+
+SELECT
+    pg_size_pretty(pg_relation_size('idx_orders_created_btree')) AS btree_size,
+    pg_size_pretty(pg_relation_size('idx_orders_created_brin')) AS brin_size;
+```
+
+Gerçek Boyut Çıktısı:
+```text
+ btree_size | brin_size 
+------------+-----------
+ 6600 kB    | 24 kB
+```
+BRIN indeksi B-Tree'den **275 kat daha küçüktür**. 2 saatlik zaman aralığı sorgusunda (`7200` satır) BRIN planı:
+```text
+ Aggregate  (cost=5695.90..5695.91 rows=1 width=8) (actual time=5.643..5.646 rows=1.00 loops=1)
+   Buffers: shared hit=261
+   ->  Bitmap Heap Scan on orders_lab  (actual time=1.259..4.557 rows=7200.00 loops=1)
+         Recheck Cond: ((created_at >= '2026-01-03 00:00:00+00'::timestamptz) AND (created_at < '2026-01-03 02:00:00+00'::timestamptz))
+         Rows Removed by Index Recheck: 6880
+         Heap Blocks: lossy=256
+         ->  Bitmap Index Scan on idx_orders_created_brin  (actual time=0.137..0.138 rows=2560.00 loops=1)
+               Buffers: shared hit=5
+ Execution Time: 5.724 ms
+```
+
+### Test 2: GIN (`jsonb_ops` vs `jsonb_path_ops`) ve Hash Boyutları
+```sql
+CREATE INDEX idx_orders_payload_gin ON orders_lab USING gin (payload);
+CREATE INDEX idx_orders_payload_pathops ON orders_lab USING gin (payload jsonb_path_ops);
+CREATE INDEX idx_orders_email_hash ON orders_lab USING hash (email);
+```
+
+Gerçek Çıktılar:
+```text
+ gin_default | gin_path_ops 
+-------------+--------------
+ 1416 kB     | 760 kB
+
+ btree_email_size | hash_email_size 
+------------------+-----------------
+ 12 MB            | 8208 kB
+```
+- `jsonb_path_ops`, yalnızca `@>` sorguları için standart `jsonb_ops` boyutunu **%46 küçülttü** (`760 kB` vs `1416 kB`).
+- `email` sütununda Hash indeks, B-Tree'ye göre **%33 daha az yer** kapladı (`8208 kB` vs `12 MB`).
+- *Not:* BRIN'in 275x boyut avantajı test tablosundaki fiziksel sıralama korelasyonuna (`~1.0`), Hash ve `jsonb_path_ops` oranları ise test verisinin anahtar/değer uzunluğuna bağlıdır.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Index Types (Chapter 11.2)",
+      url: "https://www.postgresql.org/docs/current/indexes-types.html"
+    },
+    {
+      title: "PostgreSQL Documentation: BRIN Indexes (Chapter 69)",
+      url: "https://www.postgresql.org/docs/current/brin.html"
+    },
+    {
+      title: "PostgreSQL Documentation: GIN Indexes (Chapter 68)",
+      url: "https://www.postgresql.org/docs/current/gin.html"
+    }
+  ]}
+/>

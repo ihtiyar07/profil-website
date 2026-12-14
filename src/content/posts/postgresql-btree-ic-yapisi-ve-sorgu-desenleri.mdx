@@ -1,0 +1,147 @@
+---
+title: "B-Tree İç Yapısı ve Sorgu Desenleri: pageinspect, Pattern Ops ve Multicolumn"
+slug: "postgresql-btree-ic-yapisi-ve-sorgu-desenleri"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL Lehman-Yao B-Tree sayfa yapısı, pageinspect ile meta/leaf incelemesi, text_pattern_ops ile LIKE optimizasyonu ve multicolumn indeks sütun sırası."
+tags: ["PostgreSQL", "B-Tree", "Index", "pageinspect", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 1
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL'de `CREATE INDEX` komutu aksini belirtmedikçe **B-Tree** (Lehman-Yao varyantı) oluşturur. Bu yapı tüm 8KB sayfaları dengeli (balanced) bir ağaç olarak tutar; 300.000 satırlık bir tabloda bile kökten yaprak sayfaya ulaşmak yalnızca **3 sayfa okuması** (root → branch → leaf) gerektirir.
+
+---
+
+## 1. B-Tree Sayfa Hiyerarşisi
+
+Bir B-Tree indeks dosyası üç tip 8KB sayfadan oluşur:
+- **Meta Page (Block 0):** Kök sayfa numarasını (`root`), ağaç derinliğini (`level`) ve sürüm bilgisini (`version = 4`) tutar.
+- **Branch (Internal) Pages:** Alt sayfalara yönlendiren ayırıcı anahtarları (pivot keys) içerir.
+- **Leaf Pages:** Gerçek sıralı indeks anahtarlarını ve heap tablosundaki fiziksel satır adresini (`ctid`) saklar. Leaf sayfalar birbirine çift yönlü (`btpo_prev`, `btpo_next`) bağlıdır; bu sayede `ORDER BY` ve aralık taramaları geri dönmeden ilerler.
+
+<Mermaid
+  title="1. PostgreSQL B-Tree Sayfa Hiyerarşisi (3 Seviye)"
+  ariaLabel="Meta sayfa, root, branch ve birbirine bağlı leaf sayfalarının hiyerarşik yapısı"
+  code={`
+flowchart TD
+    Meta["Block 0: Meta Page<br/>root=412, level=2"] --> Root["Root Page (Level 2)"]
+    Root --> B1["Branch Page A"]
+    Root --> B2["Branch Page B"]
+    B1 --> L1["Leaf 1 (ctid)"]
+    B1 --> L2["Leaf 2 (ctid)"]
+    B2 --> L3["Leaf 3 (ctid)"]
+    L1 <--> L2
+    L2 <--> L3
+
+    classDef meta fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef node fill:#EFF6FF,stroke:#2563EB,stroke-width:1.5px,color:#0F172A
+    classDef leaf fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class Meta meta
+    class Root,B1,B2 node
+    class L1,L2,L3 leaf
+`}
+  summarySteps={[
+    "1. Her indeks araması Block 0 (Meta Page) üzerinden güncel root veya fastroot bloğunu okuyarak başlar.",
+    "2. Ağaç yüksekliği logaritmiktir; milyonlarca satırda bile genellikle 3-4 seviyede kalır.",
+    "3. Leaf sayfaları çift yönlü bağlı olduğu için DESC sıralama ve aralık taramaları ek sıralama (Sort) gerektirmez."
+  ]}
+/>
+
+---
+
+## 2. Multicolumn İndeksler ve `text_pattern_ops`
+
+### En Sol Önek (Leftmost Prefix) Kuralı ve PG18 Skip Scan
+`(customer_id, status)` şeklinde oluşturulan birleşik bir B-Tree indeksi önce `customer_id`, eşitlik durumunda `status` değerine göre sıralanır:
+- `WHERE customer_id = 420` ➔ İndeksi **kullanır**.
+- `WHERE customer_id = 420 AND status = 'pending'` ➔ İndeksi **tam kullanır**.
+- `WHERE status = 'pending'` (tek başına) ➔ Geleneksel olarak kullanılmazdı; ancak **PostgreSQL 18 ile gelen B-Tree Skip Scan** optimizasyonu sayesinde baştaki sütunun (`customer_id`) düşük kardinaliteli (az sayıda tekil değer içeren) olduğu durumlarda planner `Skip Scan` ile sonraki sütun koşulundan da yararlanabilir. Yine de bu durum veri dağılımına ve maliyet hesabına bağlıdır; eşitlik filtrelerini başa, aralık (`>`, `<`, `BETWEEN`) filtrelerini sona yazmak temel kuraldır.
+
+### Sıralama (`ASC/DESC`, `NULLS FIRST/LAST`) ve B-Tree Deduplication
+- **Sıralama Yönü:** Çoklu sıralama içeren `ORDER BY created_at DESC, id ASC` sorguları için indeks tanımında da `(created_at DESC, id ASC)` eşleşmesi gerekir; ayrıca `NULLS FIRST` / `NULLS LAST` tercihi indeksle birebir uyuşmalıdır.
+- **B-Tree Deduplication (PG13+):** Aynı anahtar değerine sahip çok sayıda satır (`status = 'completed'`) olduğunda PostgreSQL 13+ her satır için anahtarı tekrarlamak yerine tek bir anahtar altında `ctid` listesi (posting list) tutarak indeks boyutunu ciddi oranda küçültür.
+
+### `LIKE 'prefix%'` ve Collation Tuzağı
+Veritabanı `C` / `POSIX` dışındaki bir locale (`en_US.utf8`, `tr_TR.utf8`) ile kurulduysa standart B-Tree indeksi `LIKE 'User1000%'` sorgusunu **kullanamaz**. Bunun için `text_pattern_ops` (veya `varchar_pattern_ops`) operatör sınıfıyla ikincil bir indeks gerekir.
+
+---
+
+## 3. Laboratuvar: `pageinspect` ve `text_pattern_ops` Kanıtı
+
+`postgres:18-alpine` konteynerinde 300.000 satırlık `orders_lab` tablosu üzerinde B-Tree meta verisi ve `LIKE` davranışı test edilmiştir.
+
+### Adım 1: B-Tree Meta ve Leaf Sayfa İstatistikleri
+```sql
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+
+SELECT magic, version, root, level, fastroot, fastlevel
+FROM bt_metap('orders_lab_pkey');
+
+SELECT blkno, type, live_items, dead_items, avg_item_size, free_size
+FROM bt_page_stats('orders_lab_pkey', 1);
+```
+
+Gerçek Çıktı:
+```text
+ magic  | version | root | level | fastroot | fastlevel 
+--------+---------+------+-------+----------+-----------
+ 340322 |       4 |  412 |     2 |      412 |         2
+
+ blkno | type | live_items | dead_items | avg_item_size | free_size 
+-------+------+------------+------------+---------------+-----------
+     1 | l    |        367 |          0 |            16 |       808
+```
+300.000 satırlık `BIGINT` birincil anahtarın ağaç derinliği yalnızca `level = 2` (kök + 2 adım) ve 1. leaf sayfasında `367` aktif kayıt (`avg_item_size = 16` bayt) bulunmaktadır.
+
+### Adım 2: Standart İndeks vs `text_pattern_ops`
+```sql
+CREATE INDEX idx_orders_email_default ON orders_lab (email);
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, email FROM orders_lab WHERE email LIKE 'User1000%';
+```
+
+Standart İndeks Çıktısı (Kullanılamadı):
+```text
+ Gather  (cost=1000.00..8020.50 rows=30 width=30) (actual time=0.442..24.038 rows=111.00 loops=1)
+   ->  Parallel Seq Scan on orders_lab  (actual time=4.254..13.633 rows=37.00 loops=3)
+         Filter: (email ~~ 'User1000%'::text)
+         Buffers: shared hit=5455
+ Execution Time: 24.072 ms
+```
+
+`text_pattern_ops` İndeksi ile Test:
+```sql
+CREATE INDEX idx_orders_email_pattern ON orders_lab (email text_pattern_ops);
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, email FROM orders_lab WHERE email LIKE 'User1000%';
+```
+
+Gerçek Çıktı:
+```text
+ Bitmap Heap Scan on orders_lab  (cost=89.83..4863.36 rows=30 width=30) (actual time=0.165..0.205 rows=111.00 loops=1)
+   Buffers: shared hit=4 read=3
+   ->  Bitmap Index Scan on idx_orders_email_pattern  (actual time=0.143..0.143 rows=111.00 loops=1)
+         Index Cond: ((email ~>=~ 'User1000'::text) AND (email ~<~ 'User1001'::text))
+         Buffers: shared read=3
+ Execution Time: 0.278 ms
+```
+**Sonuç:** `5455` buffer okuması ve `24.07 ms` süren paralel tablo taraması, `text_pattern_ops` ile yalnızca `7` buffer okumasına ve **`0.278 ms`** süreye (86x hızlanma) düşmüştür.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: B-Tree Indexes (Chapter 67)",
+      url: "https://www.postgresql.org/docs/current/btree.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Operator Classes and Operator Families",
+      url: "https://www.postgresql.org/docs/current/indexes-opclass.html"
+    },
+    {
+      title: "PostgreSQL Source Code: src/backend/access/nbtree/nbtsearch.c",
+      url: "https://github.com/postgres/postgres/blob/master/src/backend/access/nbtree/nbtsearch.c"
+    }
+  ]}
+/>

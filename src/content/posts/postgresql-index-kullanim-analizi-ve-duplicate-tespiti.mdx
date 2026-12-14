@@ -1,0 +1,201 @@
+---
+title: "Index Kullanılmama Sebepleri, Kullanılmayan ve Duplicate İndeks Tespiti"
+slug: "postgresql-index-kullanim-analizi-ve-duplicate-tespiti"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL planner'ın indeks kullanmama nedenleri (düşük seçicilik, implicit cast, fonksiyon sarmalama), pg_stat_user_indexes ile kullanılmayan ve pg_index ile duplicate indeks tespiti."
+tags: ["PostgreSQL", "Index", "Planner", "Optimizasyon", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 4
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Üretim veritabanlarında sıkça karşılaşılan iki zıt problem vardır: ya sorgular mevcut indeksi kullanmayıp `Seq Scan` yapar ya da zamanla biriken kullanılmayan/çakışan indeksler `INSERT/UPDATE` yazma performansını ve disk alanını boşa tüketir.
+
+---
+
+## 1. Planner Neden İndeks Kullanmaz?
+
+İndeksin var olması, optimizer'ın onu kesin seçeceği anlamına gelmez. Maliyet tabanlı planlayıcı şu 5 durumda `Seq Scan` seçer:
+
+1. **Düşük Seçicilik (Selectivity):** Sorgu tablonun %10–15'inden fazlasını döndürüyorsa, rastgele indeks+heap I/O'su yerine sıralı `Seq Scan` daha ucuzdur.
+2. **Sütunu Fonksiyonla Sarmalama:** `WHERE trim(ref_code) = '50000'` veya `WHERE date_trunc('day', created_at) = ...` ifadeleri sütun üzerindeki düz indeksi geçersiz kılar (Expression Index yoksa).
+3. **Tip Uyuşmazlığı (Implicit Cast):** Örneğin `VARCHAR` sütunu `INT` ile veya `BIGINT` sütunu `NUMERIC` ile karşılaştırılırsa indeks kullanılamayabilir.
+4. **Küçük Tablo:** Birkaç sayfadan oluşan tablolarda tüm tabloyu tek okumada belleğe almak indeks ağacını gezmekten hızlıdır.
+5. **Prefix Olmayan `LIKE '%aranan%'`:** Standart B-Tree soldan sağa sıralı olduğu için baştaki joker karakterde kullanılamaz (çözüm: `pg_trgm` + GIN).
+
+<Mermaid
+  title="1. İndeks Seçim Kararı ve Bakım Döngüsü"
+  ariaLabel="Planner maliyet kararı ile kullanılmayan ve duplicate indeks temizliği akışı"
+  code={`
+flowchart TD
+    Q["SQL Sorgusu"] --> Cast{"Fonksiyon / Cast<br/>Sütunu Bozuyor mu?"}
+    Cast -->|"Evet"| Seq1["Seq Scan (İndeks Kullanılamaz)"]
+    Cast -->|"Hayır"| Cost{"Maliyet Analizi<br/>(Seçicilik % < 10)"}
+    Cost -->|"Ucuz"| Idx["Index / Bitmap Scan"]
+    Cost -->|"Pahalı"| Seq2["Seq Scan Tercih Edilir"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Q,Cast,Cost primary
+    class Seq1,Seq2 warn
+    class Idx fast
+`}
+  summarySteps={[
+    "1. Sütun üzerinde fonksiyon veya uyumsuz tip dönüşümü varsa planner indeksi aday olarak bile görmez.",
+    "2. Aday olsa bile dönen satır oranı yüksekse maliyet hesabı gereği Seq Scan seçilir."
+  ]}
+/>
+
+---
+
+## 2. Laboratuvar: Fonksiyon Sarmalama ve Duplicate İndeks Tespiti
+
+`postgres:18-alpine` üzerinde 100.000 satırlık `cast_demo` ve 50.000 satırlık `orders_dup` tablolarıyla yapılan testler:
+
+### Test 1: Fonksiyon Sarmalama Etkisi (`trim(ref_code)`)
+```sql
+CREATE INDEX idx_cast_ref ON cast_demo (ref_code);
+
+-- 1. Doğrudan sütun karşılaştırması (Index Scan):
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM cast_demo WHERE ref_code = '50000';
+
+-- 2. Sütunu trim() ile sarmalama (Seq Scan):
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM cast_demo WHERE trim(ref_code) = '50000';
+```
+
+Gerçek Çıktılar:
+```text
+-- Doğrudan karşılaştırma:
+ Index Scan using idx_cast_ref on cast_demo  (actual time=0.046..0.047 rows=1.00 loops=1)
+   Buffers: shared hit=1 read=2
+ Execution Time: 0.072 ms
+
+-- trim(ref_code) ile sarmalama:
+ Seq Scan on cast_demo  (actual time=10.727..19.236 rows=1.00 loops=1)
+   Filter: (TRIM(BOTH FROM ref_code) = '50000'::text)
+   Rows Removed by Filter: 99999
+   Buffers: shared hit=540
+ Execution Time: 19.250 ms
+```
+Tek satır döndürmesine rağmen `trim()` kullanımı süreyi `0.072 ms`'den **`19.250 ms`'ye (267x yavaşlama)** çıkarmıştır.
+
+### Test 2: Kullanılmayan İndeksleri Bulma (`pg_stat_user_indexes`)
+```sql
+SELECT
+    schemaname || '.' || relname AS table_name,
+    indexrelname AS index_name,
+    idx_scan,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
+FROM pg_stat_user_indexes
+JOIN pg_index USING (indexrelid)
+WHERE idx_scan = 0
+  AND NOT indisunique
+  AND NOT indisprimary
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+> **Uyarı:** `idx_scan = 0` kontrolünden önce `pg_stat_reset()` tarihini kontrol edin ve **replica sunucuların** da `idx_scan` istatistiklerini ayrıca doğrulayın; primary'de kullanılmayan bir indeks read-replica'daki raporlama sorguları tarafından kullanılıyor olabilir.
+
+### Test 3: Duplicate ve Prefix-Redundant İndeks Tespiti
+`(customer_id)` üzerindeki bir indeks, `(customer_id, status)` indeksi varken çoğunlukla gereksizdir. `pg_index.indkey` (`int2vector` 0-indeksli olduğu için diziye çevrilerek) üzerinden çakışma tespiti:
+
+```sql
+WITH idx_cols AS (
+    SELECT
+        i.indrelid,
+        i.indexrelid,
+        i.indisprimary,
+        string_to_array(i.indkey::text, ' ')::int[] AS keys,
+        string_to_array(i.indclass::text, ' ')::oid[] AS opclasses,
+        pg_get_expr(i.indpred, i.indrelid) AS pred,
+        pg_get_expr(i.indexprs, i.indrelid) AS exprs
+    FROM pg_index i
+    WHERE i.indisvalid AND i.indisready
+)
+SELECT
+    a.indrelid::regclass AS table_name,
+    a.indexrelid::regclass AS redundant_index,
+    b.indexrelid::regclass AS covering_index,
+    pg_size_pretty(pg_relation_size(a.indexrelid)) AS wasted_size
+FROM idx_cols a
+JOIN idx_cols b
+  ON a.indrelid = b.indrelid
+ AND a.indexrelid <> b.indexrelid
+ AND array_length(a.keys, 1) <= array_length(b.keys, 1)
+ AND a.keys = b.keys[1:array_length(a.keys, 1)]
+ AND a.opclasses = b.opclasses[1:array_length(a.opclasses, 1)]
+ AND a.pred IS NOT DISTINCT FROM b.pred
+ AND a.exprs IS NOT DISTINCT FROM b.exprs
+ AND NOT a.indisprimary
+ORDER BY pg_relation_size(a.indexrelid) DESC;
+```
+
+Gerçek Çıktı (`orders_dup` üzerinde `idx_cust_only`, `idx_cust_dup` ve `idx_cust_status`):
+```text
+ table_name | redundant_index | covering_index  | wasted_size 
+------------+-----------------+-----------------+-------------
+ orders_dup | idx_cust_dup    | idx_cust_only   | 368 kB
+ orders_dup | idx_cust_dup    | idx_cust_status | 368 kB
+ orders_dup | idx_cust_only   | idx_cust_status | 368 kB
+ orders_dup | idx_cust_only   | idx_cust_dup    | 368 kB
+```
+Sorgu hem birebir aynı indeksleri (`idx_cust_dup` ↔ `idx_cust_only`) hem de önek olarak kapsanan indeksi (`idx_cust_only` ⊂ `idx_cust_status`) eksiksiz yakalamıştır.
+
+---
+
+## 3. Çoklu İndeks Maliyeti: Write Amplification ve HOT Kaybı
+
+Bir tabloda gereğinden fazla indeks bulundurmak yalnızca disk alanı tüketmez; doğrudan yazma (`INSERT/UPDATE/DELETE`) performansını, replikasyon gecikmesini ve bellek verimliliğini bozar:
+
+1. **Write Amplification ve WAL Şişmesi:** Tabloya gelen her `INSERT`, sahip olduğu *tüm* indeks ağaçlarına da ayrı ayrı yazılmak zorundadır. Her indeks güncellemesi ek `shared_buffers` sayfası kirletir ve diskte ek **WAL** kaydı üretir.
+2. **HOT Update Kaybı:** PostgreSQL'de bir `UPDATE` işlemi yalnızca indekslenmemiş sütunları değiştiriyorsa ve aynı 8KB sayfada yer varsa indeksleri hiç güncellemez (**Heap-Only Tuple — HOT**). Ancak güncellediğiniz sütunun üzerinde tek bir indeks bile varsa HOT devre dışı kalır ve tablodaki **tüm indeksler** yeni `ctid` ile güncellenmek zorunda kalır.
+3. **Vacuum ve Bellek Baskısı:** İndekslerin toplam boyutu tablo heap boyutunu geçerse (`indexes_size > heap_size`), `shared_buffers` çalışma kümesi indeks sayfalarıyla dolar ve `AUTOVACUUM` temizleme süresi uzar.
+
+### Laboratuvar: 2 Milyon Satırda 0 İndeks vs 6 İndeks (`INSERT` / `UPDATE` / WAL / HOT)
+`postgres:18-alpine` (`shared_buffers = 128MB`, `fillfactor = 70`) üzerinde aynı şemaya sahip `bench_no_idx` (0 indeks) ve `bench_6_idx` (6 indeks) tablolarında 2.000.000 `INSERT` ve 100.000 `UPDATE` testi:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, WAL)
+INSERT INTO bench_no_idx SELECT ... FROM generate_series(1, 2000000) g;
+
+EXPLAIN (ANALYZE, BUFFERS, WAL)
+INSERT INTO bench_6_idx SELECT ... FROM generate_series(1, 2000000) g;
+
+-- İndekslenmiş c2 sütunu üzerinde 100.000 satırlık UPDATE:
+EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE bench_no_idx SET c2 = md5(id::text || 'x') WHERE id <= 100000;
+EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE bench_6_idx  SET c2 = md5(id::text || 'x') WHERE id <= 100000;
+```
+
+Gerçek Ölçüm Özeti:
+
+| İşlem / Metrik | `bench_no_idx` (0 İndeks) | `bench_6_idx` (6 İndeks) | Fark / Etki |
+| :--- | :--- | :--- | :--- |
+| **2M `INSERT` Süresi** | `7.58 sn` (`7580 ms`) | `48.02 sn` (`48023 ms`) | **6.3x daha yavaş** |
+| **2M `INSERT` Disk Yazımı** | `55.651` written buffer | `542.128` written (+`379.571` read) | **9.7x fazla disk I/O** |
+| **2M `INSERT` WAL** | `254 MB` (`2.0M` kayıt) | `1.29 GB` (`14.1M` kayıt) | **5.1x fazla WAL** |
+| **100K `UPDATE` Süresi** | `753.6 ms` | `4599.5 ms` | **6.1x daha yavaş** |
+| **100K `UPDATE` WAL** | `15.64 MB` | `69.19 MB` | **4.4x fazla WAL** |
+| **HOT Update (`n_tup_hot_upd`)** | `44.297` | `0` | **HOT tamamen kapandı** |
+| **Toplam Boyut (Heap + İndeks)** | `297 MB` + `0 bytes` | `297 MB` + `454 MB` (`751 MB`) | İndeksler heap'in 1.5 katı |
+
+**Çıkarım:** `bench_no_idx` güncellemede tüm tabloyu `Seq Scan` ile taramasına rağmen `753 ms`'de biterken, `bench_6_idx` hedef satırları `b6_1` indeksiyle bulmasına karşın tüm 6 indeksi güncellemek ve HOT fırsatını kaybetmek yüzünden `4599 ms` sürmüştür. *(Bu oranlar test ortamındaki `shared_buffers=128MB`, `fillfactor=70` ve 6 B-Tree indeks yapısına özgüdür; gerçek üretim sistemlerinde disk IOPS ve indeks türüne göre değişir.)* Okumayı hızlandırmak için eklenen her gereksiz indeks, yazma ve replikasyon hattına katlanarak büyüyen bir G/Ç ve WAL faturası çıkarır.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Monitoring Stats - pg_stat_user_indexes",
+      url: "https://www.postgresql.org/docs/current/monitoring-stats.html"
+    },
+    {
+      title: "PostgreSQL Documentation: System Catalogs - pg_index",
+      url: "https://www.postgresql.org/docs/current/catalog-pg-index.html"
+    },
+    {
+      title: "PostgreSQL Wiki: Index Maintenance (Duplicate & Unused Indexes)",
+      url: "https://wiki.postgresql.org/wiki/Index_Maintenance"
+    }
+  ]}
+/>

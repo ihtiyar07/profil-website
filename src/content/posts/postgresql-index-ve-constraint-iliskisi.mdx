@@ -1,0 +1,123 @@
+---
+title: "Index ve Constraint İlişkisi: PK, UNIQUE, NULLS NOT DISTINCT ve Foreign Key"
+slug: "postgresql-index-ve-constraint-iliskisi"
+date: "2026-12-14"
+lang: "tr"
+summary: "PRIMARY KEY ve UNIQUE constraint'lerin indeks bağımlılığı, UNIQUE index vs constraint farkı, PG15+ NULLS NOT DISTINCT ve Foreign Key kolonlarında eksik indeksin maliyet kanıtı."
+tags: ["PostgreSQL", "Index", "Constraint", "Foreign Key", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 6
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL'de indeksler ve kısıtlar (`CONSTRAINT`) iç içe çalışır ama birebir aynı şey değildir. Bir geliştirici ile deneyimli bir DBA arasındaki en belirgin farklardan biri, `PRIMARY KEY`, `UNIQUE` ve `FOREIGN KEY` tanımlarının arka planda hangi indeksleri otomatik ürettiğini —ve hangilerini **üretmediğini**— bilmektir.
+
+---
+
+## 1. `PRIMARY KEY` ve `UNIQUE` İndeks Bağımlılığı
+
+`PRIMARY KEY` veya `UNIQUE` constraint tanımladığınızda PostgreSQL otomatik olarak bir **B-Tree Unique Index** oluşturur ve `pg_depend` üzerinden ikisini birbirine bağlar:
+- **Gelişigüzel Silinemez:** Bir constraint'e bağlı indeks `DROP INDEX` ile doğrudan silinemez (`cannot drop index ... because constraint ... requires it`); önce `ALTER TABLE ... DROP CONSTRAINT` gerekir.
+- **Zero-Downtime Geçiş (`USING INDEX`):** Üretimde büyük bir tabloya `ADD CONSTRAINT ... UNIQUE` demek tabloyu kilitler. Bunun yerine önce `CREATE UNIQUE INDEX CONCURRENTLY ...` ile indeks kilitlemeden oluşturulur, ardından `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE USING INDEX ...` ile anında constraint'e bağlanır.
+- **`UNIQUE INDEX` vs `UNIQUE CONSTRAINT`:** İkisi de tekilliği sağlar; ancak yalnızca `UNIQUE CONSTRAINT` `DEFERRABLE` (transaksiyon sonuna ertelenebilir) olabilir ve başka bir tablodan `FOREIGN KEY` ile referans alınabilir. Ayrıca partial unique (`CREATE UNIQUE INDEX ... WHERE deleted_at IS NULL`) yalnızca `UNIQUE INDEX` ile tanımlanabilir.
+
+### `NULLS NOT DISTINCT` (PostgreSQL 15+)
+SQL standardına göre `NULL = NULL` bilinmez olduğu için varsayılan `UNIQUE` kısıtı birden fazla `NULL` değere izin verir. PostgreSQL 15 ile gelen `UNIQUE NULLS NOT DISTINCT (email)` söz dizimi ise `NULL` değerlerini de tekil sayarak ikinci `NULL` kaydını engeller.
+
+---
+
+## 2. Foreign Key Kolonlarında Neden Otomatik İndeks Yoktur?
+
+> **Klasik DBA Sorusu:** *PostgreSQL'de `FOREIGN KEY` oluşturduğunuzda referans verilen (`parent`) tablonun kolonunda `PK`/`UNIQUE` indeksi zorunludur; ancak referans veren (`child`) tablonun kolonuna otomatik indeks **oluşturulmaz**.*
+
+**Sebebi:** Child tabloya yapılan her yazma bu indeksi güncellemek zorunda kalacağından PostgreSQL bunu geliştiricinin tercihine bırakır (ör. parent tablodan hiç `DELETE` yapılmayan append-only log tablolarında ek yazma maliyeti istenmeyebilir).
+
+**Risk:** Eğer parent tabloda `DELETE` veya `PK` `UPDATE` yapılırsa, PostgreSQL child tabloda referans kontrolü (veya `ON DELETE CASCADE`) için **her parent satırı başına** child tabloyu tarar; child'da indeks yoksa her defasında `Seq Scan` tetiklenir ve kilit süresi saniyelere/dakikalara çıkar.
+
+<Mermaid
+  title="1. Parent DELETE Sırasında FK İndeksi Olup Olmamasının Etkisi"
+  ariaLabel="Parent tablodan satır silinirken child tabloda FK indeksi yoksa Seq Scan, varsa Index Scan çalışması"
+  code={`
+flowchart LR
+    Del["DELETE FROM parent_t"] --> Trig["FK Trigger Kontrolü<br/>(Her Satır İçin)"]
+    Trig -->|"Child FK İndeksi YOK"| Seq["Child Tabloda Seq Scan<br/>(12.56 sn / 1000 satır)"]
+    Trig -->|"Child FK İndeksi VAR"| Idx["Child Tabloda Index Scan<br/>(28.76 ms / 1000 satır)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Del,Trig primary
+    class Seq warn
+    class Idx fast
+`}
+  summarySteps={[
+    "1. Parent tabloda PK silindiğinde veya güncellendiğinde PostgreSQL dahili RI (Referential Integrity) trigger'ı çalışır.",
+    "2. Child tabloda FK kolonu indekslenmemişse her satır için tam tablo taraması yapılır ve işlem 400+ kat yavaşlayabilir."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: `NULLS NOT DISTINCT` ve FK Eksik İndeks Maliyeti
+
+`postgres:18-alpine` üzerinde 50.000 satırlık `parent_t` ve 300.000 satırlık `child_t` (`ON DELETE CASCADE`) tablolarıyla yürütülen testler:
+
+### Test 1: `NULLS NOT DISTINCT` (PG15+)
+```sql
+CREATE TABLE users_null_default (id INT PRIMARY KEY, email TEXT UNIQUE);
+CREATE TABLE users_null_distinct (
+    id INT PRIMARY KEY,
+    email TEXT,
+    CONSTRAINT uq_email UNIQUE NULLS NOT DISTINCT (email)
+);
+
+INSERT INTO users_null_default VALUES (1, NULL), (2, NULL);  -- Başarılı (2 satır)
+INSERT INTO users_null_distinct VALUES (1, NULL);            -- Başarılı
+INSERT INTO users_null_distinct VALUES (2, NULL);            -- Hata!
+```
+Gerçek Çıktı:
+```text
+ERROR:  duplicate key value violates unique constraint "uq_email"
+DETAIL:  Key (email)=(null) already exists.
+```
+
+### Test 2: FK İndeksi Yokken vs Varken 1.000 Parent Satır `DELETE`
+```sql
+-- 1. child_t(parent_id) üzerinde indeks YOK:
+EXPLAIN (ANALYZE, BUFFERS) DELETE FROM parent_t WHERE id <= 1000;
+
+-- 2. FK indeksi eklendikten sonra:
+CREATE INDEX idx_child_parent_id ON child_t (parent_id);
+EXPLAIN (ANALYZE, BUFFERS) DELETE FROM parent_t WHERE id BETWEEN 1001 AND 2000;
+```
+
+Gerçek Çıktılar:
+```text
+-- FK İndeksi YOKKEN:
+ Trigger for constraint child_t_parent_id_fkey: time=12560.510 calls=1000
+ Execution Time: 12561.761 ms
+
+-- FK İndeksi VARKEN:
+ Trigger for constraint child_t_parent_id_fkey: time=26.233 calls=1000
+ Execution Time: 28.760 ms
+```
+Tek bir `CREATE INDEX idx_child_parent_id` eklenmesi, parent silme operasyonunu **12.56 saniyeden 28.76 ms'ye (437x hızlanma)** düşürmüştür.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Constraints (Chapter 5.5)",
+      url: "https://www.postgresql.org/docs/current/ddl-constraints.html"
+    },
+    {
+      title: "PostgreSQL Documentation: ALTER TABLE — ADD CONSTRAINT USING INDEX",
+      url: "https://www.postgresql.org/docs/current/sql-altertable.html"
+    },
+    {
+      title: "PostgreSQL Documentation: CREATE INDEX (NULLS NOT DISTINCT)",
+      url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    }
+  ]}
+/>

@@ -1,0 +1,141 @@
+---
+title: "CREATE/REINDEX CONCURRENTLY, Index Bloat ve amcheck Doğrulaması"
+slug: "postgresql-concurrently-index-bloat-ve-amcheck"
+date: "2026-12-14"
+lang: "tr"
+summary: "Production'da kilitlemeden CREATE/REINDEX CONCURRENTLY iç fazları, Visibility Map ile Heap Fetches ilişkisi, pgstatindex bloat ölçümü ve amcheck yapısal doğrulaması."
+tags: ["PostgreSQL", "CONCURRENTLY", "Bloat", "amcheck", "pgstattuple", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 5
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Standart `CREATE INDEX` komutu tablo üzerinde `ShareLock` alır; bu kilit okumalara (`SELECT`) izin verse de tüm yazmaları (`INSERT/UPDATE/DELETE`) işlem bitene kadar durdurur. Büyük bir production tablosunda bu durum dakika veya saatlerce kesinti demektir. Çözüm `CONCURRENTLY` anahtar sözcüğüdür.
+
+---
+
+## 1. `CREATE INDEX CONCURRENTLY` İç Fazları
+
+`CONCURRENTLY` yalnızca `ShareUpdateExclusiveLock` alır (diğer yazmalar kesilmez), ancak tabloyu **iki kez** tarar ve şu 3 fazda tamamlanır:
+
+<Mermaid
+  title="1. CREATE INDEX CONCURRENTLY İşlem Fazları"
+  ariaLabel="Catalog kaydı, ilk tarama, ikinci tarama ve indisvalid bayrağının açılması adımları"
+  code={`
+flowchart LR
+    P1["Faz 1: Katalog Kaydı<br/>indisvalid = false"] --> P2["Faz 2: 1. Tablo Taraması<br/>Anlık Snapshot + Bekleyen TX"]
+    P2 --> P3["Faz 3: 2. Tablo Taraması<br/>Aradaki Değişiklikleri Yakala"]
+    P3 --> Valid["indisvalid = true<br/>(Artık Sorgulara Açık)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class P1,P2,P3 primary
+    class Valid fast
+`}
+  summarySteps={[
+    "1. İndeks önce indisvalid = false olarak kataloğa yazılır; planner bu indeksi kullanmaz ancak yeni yazmalar indekse işlenir.",
+    "2. İki tarama arasında eski aktif transaction'ların bitmesi beklenir; işlem yarıda kesilirse katalogda INVALID indeks kalır."
+  ]}
+/>
+
+**Production Uyarıları:**
+- `CREATE INDEX CONCURRENTLY` bir `BEGIN ... COMMIT` bloğu içinde çalıştırılamaz.
+- İşlem deadlock veya unique violation nedeniyle yarıda kalırsa geride disk kaplayan ve yazmaları yavaşlatan bir **`INVALID` indeks** bırakır (`SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` ile kontrol edilip `DROP INDEX CONCURRENTLY` ile temizlenmelidir).
+
+---
+
+## 2. Visibility Map, Index Bloat ve `amcheck`
+
+### Index-Only Scan ve Visibility Map İlişkisi
+Bir B-Tree indeksi sorgunun istediği tüm sütunları içerse bile, MVCC görünürlük kontrolü için heap'e gidip gitmeyeceğine **Visibility Map (VM)** karar verir. İlgili heap sayfası `VACUUM` tarafından `all-visible` işaretlenmemişse `EXPLAIN ANALYZE` çıktısında `Heap Fetches > 0` görülür.
+
+### Index Bloat ve `pgstatindex`
+Yoğun `DELETE` veya rastgele `UPDATE` işlemleri sonrası B-Tree yaprak sayfalarının doluluk oranı (`avg_leaf_density`) %90'lardan %10'ların altına düşebilir. `VACUUM` boşalan yerleri işaretlese de indeks dosyasını işletim sistemine geri vermez; boyut şişkinliğini gidermek için `REINDEX INDEX CONCURRENTLY` gerekir.
+
+### `amcheck` ile İndeks Bozulma Doğrulaması
+Özellikle işletim sistemi `glibc` güncellemeleri veya donanım/disk arızaları sonrası B-Tree sıralama bütünlüğünün bozulup bozulmadığı `amcheck` eklentisiyle doğrulanır:
+- `bt_index_check('idx', heapallindexed => true)`: Sadece `AccessShareLock` alır, okuma/yazmayı engellemez.
+- `bt_index_parent_check('idx', heapallindexed => true)`: `ShareLock` alır ancak üst-alt sayfa ilişkilerini (downlink) de derinlemesine kontrol eder.
+
+---
+
+## 3. Laboratuvar: Bloat, `REINDEX CONCURRENTLY`, VM ve `amcheck`
+
+`postgres:18-alpine` üzerinde 200.000 satırlık `bloat_demo` tablosuyla yürütülen deneyin gerçek çıktıları:
+
+### Adım 1: Yoğun Silme Sonrası Bloat ve `REINDEX CONCURRENTLY`
+```sql
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+CREATE EXTENSION IF NOT EXISTS amcheck;
+
+-- Başlangıç durumu:
+SELECT index_size, avg_leaf_density, leaf_fragmentation FROM pgstatindex('idx_bloat_val');
+
+-- Satırların %90'ını silip VACUUM çalıştıralım:
+DELETE FROM bloat_demo WHERE id % 10 <> 0;
+VACUUM bloat_demo;
+SELECT index_size, avg_leaf_density, leaf_fragmentation FROM pgstatindex('idx_bloat_val');
+
+-- Kesintisiz yeniden oluşturma:
+REINDEX INDEX CONCURRENTLY idx_bloat_val;
+SELECT index_size, avg_leaf_density, leaf_fragmentation FROM pgstatindex('idx_bloat_val');
+```
+
+Gerçek Çıktılar:
+```text
+-- 1. Başlangıç (200K satır):
+ index_size | avg_leaf_density | leaf_fragmentation 
+------------+------------------+--------------------
+   11829248 |            89.91 |                  0
+
+-- 2. %90 DELETE + VACUUM sonrası (Boyut küçülmedi, yoğunluk %9.57'ye düştü):
+ index_size | avg_leaf_density | leaf_fragmentation 
+------------+------------------+--------------------
+   11829248 |             9.57 |                  0
+
+-- 3. REINDEX INDEX CONCURRENTLY sonrası (11.8 MB -> 1.2 MB):
+ index_size | avg_leaf_density | leaf_fragmentation 
+------------+------------------+--------------------
+    1204224 |            89.85 |                  0
+```
+
+### Adım 2: `VACUUM` Öncesi ve Sonrası `Heap Fetches` Farkı
+20.000 yeni satır eklendikten hemen sonra `VACUUM` yapılmadan ve yapıldıktan sonra çalıştırılan `Index Only Scan`:
+
+```text
+-- VACUUM Öncesi (Visibility Map henüz güncellenmedi):
+ Index Only Scan using idx_bloat_val on bloat_demo  (actual time=0.041..0.042 rows=1.00 loops=1)
+   Heap Fetches: 1
+   Buffers: shared hit=5
+
+-- VACUUM Sonrası (All-Visible işaretlendi):
+ Index Only Scan using idx_bloat_val on bloat_demo  (actual time=0.060..0.061 rows=1.00 loops=1)
+   Heap Fetches: 0
+   Buffers: shared hit=4
+```
+
+### Adım 3: `amcheck` Yapısal Bütünlük Testi
+```sql
+SELECT bt_index_check('idx_bloat_val', heapallindexed => true);
+SELECT bt_index_parent_check('idx_bloat_val', heapallindexed => true);
+```
+Her iki fonksiyonun da hata fırlatmadan boş satır (`(1 row)`) döndürmesi, indeksteki tüm B-Tree sayfalarının ve heap eşleşmelerinin tutarlı olduğunu doğrular.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Building Indexes Concurrently",
+      url: "https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY"
+    },
+    {
+      title: "PostgreSQL Documentation: amcheck — Tools to verify table and index consistency",
+      url: "https://www.postgresql.org/docs/current/amcheck.html"
+    },
+    {
+      title: "PostgreSQL Documentation: pgstattuple — pgstatindex",
+      url: "https://www.postgresql.org/docs/current/pgstattuple.html"
+    }
+  ]}
+/>

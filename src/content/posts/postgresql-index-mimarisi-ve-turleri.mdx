@@ -1,0 +1,90 @@
+---
+title: "PostgreSQL Index Mimarisi: Erişim Yöntemleri ve İndeksleme Stratejileri"
+slug: "postgresql-index-mimarisi-ve-turleri"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL'in Index Access Method (pg_am) mimarisi, B-Tree, GIN, GiST, SP-GiST, BRIN ve Hash indeks türlerinin seçim kriterleri ve indeks bakım pratikleri."
+tags: ["PostgreSQL", "Index", "B-Tree", "Performans", "Mimari"]
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL'de bir tablo satırlarını fiziksel olarak heap sayfalarında sırasız saklar. Milyonlarca satır arasında `Seq Scan` yapmadan hedef kayda milisaniyeler içinde ulaşmanın yolu **Index Access Method (`pg_am`)** katmanıdır. PostgreSQL tek bir indeks yapısına bağımlı değildir; veri tipine ve sorgu desenine göre özelleşmiş 6 yerleşik erişim yöntemi sunar.
+
+Bu rehber dizisi; B-Tree iç yapısından Partial/Covering/Expression indekslere, GIN/GiST/BRIN/Hash seçiminden `CONCURRENTLY` bakımına, index bloat ve `amcheck` doğrulamasına kadar üretim ortamındaki tüm indeksleme pratiklerini Docker laboratuvar çıktılarıyla ele alır.
+
+---
+
+## 1. Index Access Method (`pg_am`) ve Seçim Akışı
+
+Her indeks türü, farklı operatör sınıflarını (**Operator Class**) ve arama algoritmalarını destekler. Yanlış indeks türü seçmek hem disk alanını israf eder hem de yazma (`INSERT/UPDATE/DELETE`) maliyetini artırır.
+
+<Mermaid
+  title="1. Sorgu Desenine Göre PostgreSQL İndeks Türü Seçimi"
+  ariaLabel="Sorgu ve veri tipine göre B-Tree, GIN, GiST, BRIN veya Hash indeks seçim akışı"
+  code={`
+flowchart TD
+    Q["Sorgu & Veri Tipi"] --> EqRange{"Eşitlik / Aralık / ORDER BY?"}
+    EqRange -->|"Evet (Genel Amaçlı)"| BTree["B-Tree (Varsayılan)"]
+    EqRange -->|"Sadece = ve Çok Büyük Metin"| Hash["Hash Index"]
+    Q -->|"JSONB / Array / Full-Text"| GIN["GIN (Ters İndeks)"]
+    Q -->|"Coğrafi / Range / Exclusion"| GiST["GiST / SP-GiST"]
+    Q -->|"Fiziksel Sıralı (Log / Zaman)"| BRIN["BRIN (Blok Özeti)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef process fill:#EFF6FF,stroke:#2563EB,stroke-width:1.5px,color:#0F172A
+    classDef storage fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Q,EqRange primary
+    class BTree,Hash,GIN,GiST process
+    class BRIN storage
+`}
+  summarySteps={[
+    "1. Standart eşitlik (=), aralık (<, >, BETWEEN) ve sıralama (ORDER BY) sorguları için B-Tree temel tercihtir.",
+    "2. JSONB, dizi (array) veya trigram metin aramaları gibi çok değer içeren alanlarda GIN kullanılır.",
+    "3. Fiziksel olarak ekleme sırasına göre artan yüz milyonlarca satırlık zaman/log tablolarında BRIN çok düşük disk maliyetiyle tarama hızlandırır."
+  ]}
+/>
+
+---
+
+## 2. Yerleşik İndeks Türleri Özeti
+
+| İndeks Türü | Desteklenen Operatörler | İdeal Kullanım Senaryosu |
+| :--- | :--- | :--- |
+| **B-Tree** | `<`, `<=`, `=`, `>=`, `>`, `BETWEEN`, `IN`, `IS NULL` | Primary Key, Foreign Key, tarih/tutar aralıkları, sıralama |
+| **Partial / Covering** | B-Tree alt kümeleri ve `INCLUDE` sütunları | Sıcak alt kümeler (`WHERE status = 'pending'`), Index-Only Scan |
+| **GIN** | `@>`, `?`, `?&`, `?|`, `@@` | JSONB belge aramaları, `text[]` dizileri, `pg_trgm` `LIKE '%foo%'` |
+| **GiST / SP-GiST** | `&&`, `@>`, `<@`, `<->` | PostGIS geometrileri, `tstzrange` çakışma kontrolü (`EXCLUDE`) |
+| **BRIN** | `<`, `<=`, `=`, `>=`, `>` | Fiziksel olarak sıralı çok büyük `created_at` / `id` tabloları |
+| **Hash** | Sadece `=` | Büyük `TEXT`/`UUID` sütunlarında yalnızca eşitlik aramaları (PG10+ WAL güvenli) |
+
+> **Mühendislik Kuralı (Write Amplification):** İndeksler okumayı hızlandırır ama bedelsiz değildir. Bir tabloya eklenen her ikincil indeks; tüm `INSERT`/`DELETE` işlemlerine ek B-Tree/GIN güncellemesi, daha fazla `shared_buffers` kirliliği, katlanan **WAL üretimi** ve güncellenen sütun indekslenmişse **HOT Update fırsatının kaybı** anlamına gelir. Gereksiz veya çakışan indeksler doğrudan yazma gecikmesi üretir.
+
+---
+
+## 3. Rehber Alt Konuları ve Laboratuvar Modülleri
+
+1. **[B-Tree & Sorgu Desenleri](/posts/postgresql-btree-ic-yapisi-ve-sorgu-desenleri):** Lehman-Yao B-Tree sayfa hiyerarşisi (`bt_metap`), `text_pattern_ops` ile `LIKE 'prefix%'` hızlandırma ve multicolumn en sol önek kuralı.
+2. **[Partial, Covering & Expression](/posts/postgresql-partial-covering-ve-expression-indexler):** `WHERE` filtreli kısmi indekslerle %75+ boyut tasarrufu, `INCLUDE` ile `Heap Fetches: 0` sağlama ve `IMMUTABLE` ifade indeksleri.
+3. **[GIN, GiST, BRIN & Hash](/posts/postgresql-gin-gist-brin-ve-hash-indexler):** 300K satırda B-Tree (`6600 kB`) vs BRIN (`24 kB`) karşılaştırması, `jsonb_path_ops` optimizasyonu ve Hash indeks sınırları.
+4. **[Index Kullanımı & Duplicate](/posts/postgresql-index-kullanim-analizi-ve-duplicate-tespiti):** Planner'ın indeks seçmeme nedenleri, `pg_stat_user_indexes` ile kullanılmayan indeks avı ve `pg_index` ile çakışan (redundant) indeks tespiti.
+5. **[CONCURRENTLY, Bloat & amcheck](/posts/postgresql-concurrently-index-bloat-ve-amcheck):** Kilitlemeden `CREATE/REINDEX CONCURRENTLY`, `pgstatindex` ile yaprak yoğunluğu ölçümü, Visibility Map ilişkisi ve `amcheck` ile bozulma kontrolü.
+6. **[Index & Constraint İlişkisi](/posts/postgresql-index-ve-constraint-iliskisi):** `PK`/`UNIQUE` indeks bağımlılığı, `NULLS NOT DISTINCT` (PG15+) ve Foreign Key kolonunda eksik indeksin 437x silme maliyeti.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Chapter 11 - Indexes",
+      url: "https://www.postgresql.org/docs/current/indexes.html"
+    },
+    {
+      title: "PostgreSQL Source Code: src/backend/access/index/indexam.c",
+      url: "https://github.com/postgres/postgres/blob/master/src/backend/access/index/indexam.c"
+    },
+    {
+      title: "The Internals of PostgreSQL: Index Access Methods",
+      url: "https://www.interdb.jp/pg/"
+    }
+  ]}
+/>

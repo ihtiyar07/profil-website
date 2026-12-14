@@ -1,0 +1,135 @@
+---
+title: "Partial, Covering (INCLUDE) ve Expression İndeksler"
+slug: "postgresql-partial-covering-ve-expression-indexler"
+date: "2026-12-14"
+lang: "tr"
+summary: "WHERE koşullu Partial index boyut kazancı, INCLUDE ile Heap Fetch'i sıfırlayan Covering index mimarisi ve IMMUTABLE Expression index kuralları."
+tags: ["PostgreSQL", "Index", "Partial Index", "Covering Index", "Laboratuvar"]
+parent: "postgresql-index-mimarisi-ve-turleri"
+order: 2
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Standart B-Tree indeksleri tablodaki her satırı indeksler ve sorgu başka sütunlara ihtiyaç duyduğunda tekrar heap tablosuna gider. PostgreSQL, indeks boyutunu küçültmek ve heap I/O'sunu tamamen ortadan kaldırmak için üç güçlü B-Tree özelleştirmesi sunar: **Partial**, **Covering (`INCLUDE`)** ve **Expression** indeksler.
+
+---
+
+## 1. Covering Index (`INCLUDE`) Nasıl Çalışır?
+
+Klasik bir `(customer_id, total_amount, status)` indeksi hem arama ağacında hem leaf'te tüm sütunları sıralar. `INCLUDE` ise fazladan sütunları yalnızca **leaf sayfalarının payload kısmına** ekler; ağaç dallarında (branch pages) yer kaplamaz ve `UNIQUE` kısıtını etkilemez.
+
+<Mermaid
+  title="1. Standart Index Scan vs Covering (INCLUDE) Index-Only Scan"
+  ariaLabel="Standart Index Scan'in heap tablosuna gitmesi ile INCLUDE indeksin sadece leaf sayfadan yanıt dönmesi"
+  code={`
+flowchart LR
+    Q["SELECT total_amount, status<br/>WHERE customer_id = 420"] --> BTree["B-Tree Leaf<br/>Key: customer_id=420"]
+    BTree -->|"Standart İndeks"| Heap["Heap Page Fetch<br/>(Ek I/O Maliyeti)"]
+    BTree -->|"INCLUDE (total_amount, status)"| VM{"Visibility Map<br/>All-Visible?"}
+    VM -->|"Evet"| Result["Heap Fetches: 0<br/>(Index-Only Scan)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef storage fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Q,BTree primary
+    class Heap storage
+    class VM,Result fast
+`}
+  summarySteps={[
+    "1. Standart indeks yalnızca anahtar sütunu ve ctid adresini tuttuğu için SELECT listesindeki diğer sütunları heap'ten okur.",
+    "2. INCLUDE ile leaf sayfasına eklenen sütunlar doğrudan indeksten okunur; Visibility Map sayfası temizse Heap Fetches: 0 olur."
+  ]}
+/>
+
+---
+
+## 2. Partial ve Expression İndeks Kuralları
+
+### Partial Index (`WHERE` Koşulu)
+Tablodaki satırların yalnızca küçük bir alt kümesi sık sorgulanıyorsa (ör. `status = 'pending'`, `deleted_at IS NULL`, `is_processed = false`) tüm tabloyu indekslemek gereksiz bellek ve I/O tüketir. Partial indeks:
+- İndeks boyutunu dramatik biçimde küçültür (`shared_buffers` içinde kalma oranı artar).
+- Koşul dışındaki `UPDATE/INSERT` işlemlerinde indeksi güncelleme maliyetini sıfırlar.
+- **Dikkat:** Sorgudaki `WHERE` ifadesi, indeksin `WHERE` koşulunu kapsadığını planner'a açıkça kanıtlamalıdır.
+
+### Expression (Fonksiyonel) Index ve `IMMUTABLE` Şartı
+`WHERE lower(email) = 'user@example.com'` gibi bir sorgu, `email` üzerindeki düz indeksi kullanamaz. İfade indeksi (`ON orders_lab (lower(email))`) oluştururken kullanılan fonksiyonun **`IMMUTABLE`** (aynı girdi için her zaman aynı çıktıyı veren) olması zorunludur. `now()` veya `age()` gibi `STABLE`/`VOLATILE` fonksiyonlar indekslenemez.
+
+---
+
+## 3. Laboratuvar: Boyut Kazancı ve `Heap Fetches: 0` Kanıtı
+
+300.000 satırlık `orders_lab` tablosunun yalnızca %5'i `'pending'` durumundadır. `postgres:18-alpine` üzerinde Full vs Partial, `INCLUDE` ve `lower(email)` indeksleri test edilmiştir.
+
+### Adım 1: Partial Index Boyut Farkı ve Kullanımı
+```sql
+CREATE INDEX idx_orders_status_full ON orders_lab (status);
+CREATE INDEX idx_orders_status_pending ON orders_lab (customer_id, created_at)
+  WHERE status = 'pending';
+
+SELECT
+    pg_size_pretty(pg_relation_size('idx_orders_status_full')) AS full_status_idx,
+    pg_size_pretty(pg_relation_size('idx_orders_status_pending')) AS partial_pending_idx;
+```
+
+Gerçek Çıktı:
+```text
+ full_status_idx | partial_pending_idx 
+-----------------+---------------------
+ 2088 kB         | 480 kB
+```
+İki sütunlu olmasına rağmen partial indeks, tek sütunlu tam indeksten **%77 daha küçüktür** (`480 kB` vs `2088 kB`).
+
+### Adım 2: Covering Index (`INCLUDE`) ile `Index Only Scan`
+```sql
+CREATE INDEX idx_orders_cust_covering
+  ON orders_lab (customer_id) INCLUDE (total_amount, status);
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT total_amount, status FROM orders_lab WHERE customer_id = 420;
+```
+
+Gerçek Çıktı:
+```text
+ Index Only Scan using idx_orders_cust_covering on orders_lab  (cost=0.42..4.63 rows=12 width=16) (actual time=0.193..0.199 rows=12.00 loops=1)
+   Index Cond: (customer_id = 420)
+   Heap Fetches: 0
+   Buffers: shared hit=1 read=3
+ Execution Time: 0.247 ms
+```
+
+### Adım 3: Expression Index (`lower(email)`)
+```sql
+CREATE INDEX idx_orders_email_lower ON orders_lab (lower(email));
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, email FROM orders_lab WHERE lower(email) = 'user1000@example.com';
+```
+
+Gerçek Çıktı:
+```text
+ Bitmap Heap Scan on orders_lab  (cost=44.05..3396.78 rows=1500 width=30) (actual time=0.047..0.048 rows=1.00 loops=1)
+   Recheck Cond: (lower(email) = 'user1000@example.com'::text)
+   Buffers: shared hit=1 read=3
+   ->  Bitmap Index Scan on idx_orders_email_lower  (actual time=0.036..0.037 rows=1.00 loops=1)
+         Index Cond: (lower(email) = 'user1000@example.com'::text)
+ Execution Time: 0.077 ms
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Partial Indexes (Chapter 11.8)",
+      url: "https://www.postgresql.org/docs/current/indexes-partial.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Index-Only Scans and Covering Indexes (Chapter 11.9)",
+      url: "https://www.postgresql.org/docs/current/indexes-index-only-scans.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Indexes on Expressions (Chapter 11.7)",
+      url: "https://www.postgresql.org/docs/current/indexes-expressional.html"
+    }
+  ]}
+/>

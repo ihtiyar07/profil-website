@@ -34,14 +34,15 @@ PostgreSQL'de `text` ve `varchar(n)` fiziksel depolama açısından temelde ayn�
 
 ### `IDENTITY` vs `SERIAL` ve `UUIDv4` vs PG18 `uuidv7()`
 - **`GENERATED ALWAYS AS IDENTITY`:** SQL standardına uygundur, sequence yetkileri tabloya bağlıdır. `SERIAL` ise arka planda ayrı bir sequence oluşturur ve yetki/sahiplik yönetiminde sorun çıkarabilir.
-- **`UUIDv4` (`gen_random_uuid()`) vs PG18 `uuidv7()`:** `UUIDv4` tamamen rastgele olduğu için büyük B-Tree indekslerinde sayfa bölünmelerini (page split) ve fragmentation'ı artırabilir. **PostgreSQL 18** ile yerleşik gelen `uuidv7()` ise başlangıcında zaman damgası taşıdığı için ekleme yerelliğini iyileştirir; ancak *zaman bilgisini dışarı sızdırabileceği* (oluşturulma zamanı tahmini) ve her iş yükünde otomatik olarak daha hızlı olmayacağı unutulmamalıdır.
+- **`UUIDv4` (`gen_random_uuid()` / `uuidv4()`) vs PG18 `uuidv7()`:** `UUIDv4` tamamen rastgele olduğu için her eklemede B-Tree'nin farklı yaprak sayfalarına dokunur; tablo `shared_buffers` boyutunu aştığında diskten sürekli soğuk sayfa okuması (`shared read`), checkpoint sonrası yüksek **Full-Page Image (WAL FPI)** maliyeti ve yaprak bölünmesi (page split) yaratabilir. **PostgreSQL 18** ile yerleşik gelen `uuidv7()` (ve `uuid_extract_timestamp()`) ise ilk 48 bitinde Unix epoch milisaniye bilgisini taşıdığı için B-Tree'nin **en sağdaki sıcak yaprak sayfasına** ardışık ekleme yapar; böylece önbellek yerelliğini korur ve daha az buffer/WAL tüketir. *(Not: `uuidv7()` oluşturulma zamanını dışarı sızdırabileceği için gizlilik gerektiren dış ID'lerde dikkatli kullanılmalıdır; `uuidv8` ise PG18'de yerleşik değildir.)*
 
 ---
 
-## 2. Laboratuvar: `UUIDv4` vs PG18 `UUIDv7` (300K Satır)
+## 2. Laboratuvar: `UUIDv4` vs PG18 `UUIDv7` (300K İndeks & 500K WAL Testi)
 
-`postgres:18-alpine` üzerinde aynı satır sayısı (`300.000`), aynı `fillfactor` ve aynı `PRIMARY KEY` B-Tree indeks tanımıyla yapılan karşılaştırma:
+`postgres:18-alpine` (`shared_buffers = 128MB`) üzerinde aynı satır sayısı, aynı `fillfactor` ve aynı `PRIMARY KEY` B-Tree indeks tanımıyla yapılan iki test:
 
+### Test 1: 300K Satır İndeks Boyutu ve Yaprak Yoğunluğu
 ```sql
 CREATE EXTENSION IF NOT EXISTS pgstattuple;
 
@@ -60,8 +61,29 @@ Gerçek Ölçüm Çıktısı:
  uuid4 | 27 MB    | 11 MB   |            74.21 |              49.75
  uuid7 | 27 MB    | 9264 kB |            89.95 |                  0
 ```
-- **Ekleme Süresi:** `uuid4` `1712.6 ms` sürerken `uuid7` `1312.3 ms` sürdü.
-- **İndeks Yoğunluğu:** Aynı `27 MB` tablo verisi için `uuidv7()` indeksi %16 daha küçük (`9264 kB` vs `11 MB`) ve sıfır yaprak parçalanmasıyla (`0%` vs `%49.75`) oluştu.
+
+### Test 2: 500K `INSERT` Buffer Erişimi ve WAL Üretimi
+```sql
+EXPLAIN (ANALYZE, BUFFERS, WAL)
+INSERT INTO u4_wal SELECT gen_random_uuid(), repeat('a', 40) FROM generate_series(1, 500000);
+
+EXPLAIN (ANALYZE, BUFFERS, WAL)
+INSERT INTO u7_wal SELECT uuidv7(), repeat('a', 40) FROM generate_series(1, 500000);
+```
+
+Gerçek Çıktılar:
+```text
+-- UUIDv4 (500K INSERT):
+ Buffers: shared hit=1952899 read=1 dirtied=8097 written=8098
+ WAL: records=1002412 bytes=100780208 (100.78 MB)
+ Execution Time: 2988.059 ms
+
+-- PG18 UUIDv7 (500K INSERT):
+ Buffers: shared hit=1097112 read=1 dirtied=7611 written=7612
+ WAL: records=1001926 bytes=93642808 (93.64 MB)
+ Execution Time: 2151.511 ms
+```
+**Sonuç:** Aynı `27 MB` tablo verisi için `uuidv7()` indeksi %16 daha küçük (`9264 kB` vs `11 MB`), sıfır yaprak parçalanmasıyla (`0%` vs `%49.75`) oluştu; 500K eklemede **%44 daha az buffer erişimi** (`1.09M` vs `1.95M`) ve daha düşük WAL üretimiyle %28 daha hızlı tamamlandı. Tablo bellek sınırını aştığında bu cache yerelliği farkı çok daha belirgin hale gelir.
 
 <References
   items={[

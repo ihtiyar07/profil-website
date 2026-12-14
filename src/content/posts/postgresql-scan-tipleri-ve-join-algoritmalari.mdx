@@ -1,0 +1,119 @@
+---
+title: "Scan Tipleri (Bitmap Scan) ve Join Algoritmaları"
+slug: "postgresql-scan-tipleri-ve-join-algoritmalari"
+date: "2026-12-14"
+lang: "tr"
+summary: "Seq, Index, Index Only ve Bitmap Index/Heap Scan (BitmapAnd, lossy bitmap), ayrıca Nested Loop, Hash Join ve Merge Join algoritmalarının seçim kuralları."
+tags: ["PostgreSQL", "Bitmap Scan", "Hash Join", "Nested Loop", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 2
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+PostgreSQL veriyi tablodan okurken **Scan**, iki veri kümesini birleştirirken **Join** düğümlerini kullanır. Doğru indekse sahip olsanız bile planner satır sayısına ve `work_mem` sınırına bağlı olarak farklı tarama ve birleştirme stratejileri seçer.
+
+---
+
+## 1. Dört Temel Scan Tipi ve `Bitmap` Mekanizması
+
+1. **Sequential Scan (`Seq Scan`):** Tablonun tüm sayfalarını baştan sona sırayla okur. Küçük tablolarda veya satırların büyük kısmı döndüğünde en hızlı yöntemdir.
+2. **Index Scan:** B-Tree'den eşleşen `ctid` adreslerini sırayla alır ve her biri için heap sayfasını ziyaret eder (az satır için idealdir).
+3. **Index Only Scan:** Sorgunun istediği tüm sütunlar indeksteyse ve heap sayfası Visibility Map üzerinde `all-visible` ise heap'e hiç gitmeden indeksten döner.
+4. **Bitmap Index Scan + Bitmap Heap Scan:** İndeksten tüm eşleşen `ctid` konumlarını önce bellekte bir **bitmap** yapısında toplar, ardından heap sayfalarını fiziksel sırayla (`block 1, 2, 5...`) okuyarak rastgele I/O'yu sıralı I/O'ya çevirir.
+   - **`BitmapAnd` / `BitmapOr`:** İki ayrı indeksin (`a = 10 AND b = 10`) bitmap'lerini bellekte mantıksal `AND`/`OR` ile birleştirir.
+   - **Lossy Bitmap:** Eğer bitmap `work_mem` içine sığmazsa, PostgreSQL exact tuple konumlarını tutmaktan vazgeçip **sayfa seviyesine (`lossy`)** düşer; ardından `Bitmap Heap Scan` aşamasında `Recheck Cond` çalıştırarak sayfadaki tüm satırları tekrar süzer.
+
+---
+
+## 2. Üç Join Algoritması
+
+| Join Tipi | Nasıl Çalışır? | İdeal Senaryo |
+| :--- | :--- | :--- |
+| **Nested Loop** | Dış tablodaki her satır için iç tabloda arama yapar. | Dış küme küçük + iç tabloda Join kolonu indeksli |
+| **Hash Join** | Küçük tarafı bellekte (`Hash`) indeksler, büyük tarafı üzerinden akıtır. | Büyük tablolar, yalnızca `=` koşulu, yeterli `work_mem` |
+| **Merge Join** | İki sıralı akışı fermuar gibi tek geçişte birleştirir. | Her iki taraf da Join kolonuna göre sıralıysa (indeks veya büyük veri) |
+
+<Mermaid
+  title="1. BitmapAnd ve Lossy Bitmap Akışı"
+  ariaLabel="İki indeksin BitmapAnd ile birleşmesi ve work_mem aşımında lossy recheck yapılması"
+  code={`
+flowchart LR
+    I1["Bitmap Index Scan (a = 10)"] --> AND["BitmapAnd"]
+    I2["Bitmap Index Scan (b = 10)"] --> AND
+    AND --> Mem{"work_mem<br/>Yeterli mi?"}
+    Mem -->|"Evet"| Exact["Heap Blocks: exact<br/>(Doğrudan Tuple Okuma)"]
+    Mem -->|"Hayır"| Lossy["Heap Blocks: lossy<br/>(Sayfa Seviyesi + Recheck Cond)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class I1,I2,AND,Mem primary
+    class Exact fast
+    class Lossy warn
+`}
+  summarySteps={[
+    "1. BitmapAnd iki farklı indeksten gelen aday blok/satır haritalarını kesiştirir.",
+    "2. work_mem dolduğunda bitmap sayfa seviyesine (lossy) düşer ve Recheck Cond ek CPU yükü getirir."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: `BitmapAnd` Lossy vs Exact Geçişi
+
+`postgres:18-alpine` üzerinde 300.000 satırlık `bm_t` tablosunda (`idx_bm_a` ve `idx_bm_b` ayrı indeksler) önce `work_mem = '64kB'`, ardından `'4MB'` ile test edilmiştir.
+
+### Problem: `64kB` ile `lossy` Bitmap ve 132K Gereksiz Recheck
+```sql
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM bm_t WHERE a = 10 AND b = 10;
+```
+
+Gerçek Çıktı:
+```text
+ Aggregate  (cost=361.18..361.19 rows=1 width=8) (actual time=13.890..13.893 rows=1.00 loops=1)
+   Buffers: shared hit=3000 read=14
+   ->  Bitmap Heap Scan on bm_t  (actual time=1.428..13.703 rows=3000.00 loops=1)
+         Recheck Cond: ((a = 10) AND (b = 10))
+         Rows Removed by Index Recheck: 132352
+         Heap Blocks: exact=932 lossy=2068
+         ->  BitmapAnd  (actual time=1.277..1.278 rows=0.00 loops=1)
+               ->  Bitmap Index Scan on idx_bm_a  (actual time=0.508..0.508 rows=3000.00 loops=1)
+               ->  Bitmap Index Scan on idx_bm_b  (actual time=0.687..0.688 rows=6000.00 loops=1)
+ Execution Time: 13.997 ms
+```
+
+### Çözüm: `4MB` ile Tam `exact` Bitmap
+```sql
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM bm_t WHERE a = 10 AND b = 10;
+```
+
+Gerçek Çıktı:
+```text
+ Aggregate  (cost=361.18..361.19 rows=1 width=8) (actual time=4.623..4.625 rows=1.00 loops=1)
+   ->  Bitmap Heap Scan on bm_t  (actual time=2.245..4.427 rows=3000.00 loops=1)
+         Heap Blocks: exact=3000
+         ->  BitmapAnd  (actual time=1.707..1.708 rows=0.00 loops=1)
+ Execution Time: 4.854 ms
+```
+**Sonuç:** `lossy=2068` ortadan kalktı, `132.352` gereksiz satır recheck'i sıfırlandı ve süre `13.997 ms`'den **`4.854 ms`'ye** düştü.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Source Code: src/backend/executor/nodeBitmapHeapscan.c",
+      url: "https://github.com/postgres/postgres/blob/master/src/backend/executor/nodeBitmapHeapscan.c"
+    },
+    {
+      title: "PostgreSQL Documentation: Planner Join Methods",
+      url: "https://www.postgresql.org/docs/current/planner-optimizer.html"
+    },
+    {
+      title: "The Internals of PostgreSQL: Chapter 3.5 — Join Operations",
+      url: "https://www.interdb.jp/pg/pgsql03.html#_3.5."
+    }
+  ]}
+/>

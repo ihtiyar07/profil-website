@@ -1,0 +1,72 @@
+---
+title: "PostgreSQL Query Planner ve Performans Analizi"
+slug: "postgresql-query-planner-ve-performans-analizi"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL maliyet tabanlı sorgu planlayıcısı (Query Planner), EXPLAIN BUFFERS okuma, Scan/Join algoritmaları, istatistikler, JIT, Prepared Statements ve production teşhisi."
+tags: ["PostgreSQL", "Query Planner", "EXPLAIN", "Performans", "Mimari"]
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+İndeksler veriye *nasıl* erişileceğini belirler; **Query Planner (Optimizer)** ise verilen bir SQL sorgusu için hangi erişim yolunun ve birleştirme algoritmasının seçileceğine karar verir. PostgreSQL tamamen **maliyet tabanlı (Cost-Based Optimizer)** bir planlayıcı kullanır: olası yürütme planlarını üretir, katalog istatistiklerine dayanarak her birinin CPU ve G/Ç maliyetini tahmin eder ve toplam maliyeti en düşük olan planı Executor'a iletir.
+
+Bu rehber dizisi; `EXPLAIN (ANALYZE, BUFFERS)` okumaktan `BitmapAnd` / `Join` seçimlerine, `CREATE STATISTICS` ile yanlış tahminleri düzeltmekten `JIT` / `CTE` / `Prepared Statement` tuzaklarına ve production'daki plan regresyonu teşhisine kadar planner mimarisini Docker laboratuvarlarıyla ele alır.
+
+---
+
+## 1. Planner Karar Mekanizması
+
+<Mermaid
+  title="1. PostgreSQL Query Planner Karar ve Yürütme Hattı"
+  ariaLabel="Sorgunun istatistik ve maliyet parametreleriyle plan ağacına dönüşüp Executor'da çalışması"
+  code={`
+flowchart LR
+    SQL["Parse / Rewrite<br/>Edilmiş Sorgu"] --> Stats["pg_statistic /<br/>pg_stats"]
+    Cost["Maliyet Parametreleri<br/>(random_page_cost vb.)"] --> Planner["Query Planner<br/>(Join Order + Access Path)"]
+    Stats --> Planner
+    Planner --> Plan["En Düşük Maliyetli<br/>Execution Plan"]
+    Plan --> Exec["Executor &<br/>BUFFERS / Wait Events"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef mem fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef storage fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class SQL,Planner,Plan primary
+    class Cost,Exec mem
+    class Stats storage
+`}
+  summarySteps={[
+    "1. Planner tabloyu taramadan önce pg_statistic istatistiklerini ve oturum maliyet parametrelerini okur.",
+    "2. Tüm aday tarama (Scan) ve birleştirme (Join) sıralamalarını maliyetlendirip en düşük total cost planını seçer.",
+    "3. Tahmini satır sayısı (rows) ile gerçek satır sayısı (actual rows) arasındaki büyük sapmalar yanlış plan seçiminin temel sebebidir."
+  ]}
+/>
+
+---
+
+## 2. Rehber Alt Konuları ve Laboratuvar Modülleri
+
+1. **[EXPLAIN & BUFFERS Okuma](/posts/postgresql-explain-analyze-ve-buffers-rehberi):** Plan ağacını en içten dışa okuma, `cost` / `rows` / `actual time` farkı ve `shared hit` / `shared read` / `temp written` anlamları.
+2. **[Scan & Join Algoritmaları](/posts/postgresql-scan-tipleri-ve-join-algoritmalari):** `Seq`, `Index`, `Index Only` ve `BitmapAnd` (`work_mem` lossy düşüşü) taramaları ile `Nested Loop`, `Hash Join`, `Merge Join` seçimi.
+3. **[İstatistikler & Cardinality](/posts/postgresql-istatistikler-ve-extended-statistics):** `ANALYZE`, `pg_stats`, `default_statistics_target` ve ilişkili kolonlarda `CREATE STATISTICS` ile 8.5x tahmin hatasını düzeltme.
+4. **[Maliyet, Parallel, JIT & CTE](/posts/postgresql-planner-maliyet-parallel-jit-ve-cte):** `random_page_cost`, `effective_cache_size`, `join_collapse_limit`, `JIT` kapatma kriteri ve PG12+ `CTE` materialization.
+5. **[Prepared Statements & Cache](/posts/postgresql-prepared-statements-ve-plan-cache):** İlk 5 çalıştırmadan sonra `Generic Plan` kilidi, skewed veride `plan_cache_mode = force_custom_plan` çözümü.
+6. **[Production Analiz & Regresyon](/posts/postgresql-production-performans-analizi-ve-regresyon):** `pg_stat_statements`, `auto_explain`, `hypopg`, `pg_hint_plan`, `pg_stat_activity` wait event'leri ve Plan Regression.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Performance Tips — Using EXPLAIN",
+      url: "https://www.postgresql.org/docs/current/using-explain.html"
+    },
+    {
+      title: "PostgreSQL Documentation: Planner / Optimizer Configuration",
+      url: "https://www.postgresql.org/docs/current/runtime-config-query.html"
+    },
+    {
+      title: "The Internals of PostgreSQL: Chapter 3 — Query Processing",
+      url: "https://www.interdb.jp/pg/pgsql03.html"
+    }
+  ]}
+/>

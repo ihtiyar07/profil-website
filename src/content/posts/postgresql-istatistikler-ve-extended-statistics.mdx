@@ -1,0 +1,106 @@
+---
+title: "İstatistikler, pg_stats ve Extended Statistics (Cardinality)"
+slug: "postgresql-istatistikler-ve-extended-statistics"
+date: "2026-12-14"
+lang: "tr"
+summary: "ANALYZE ve pg_stats anatomisi, default_statistics_target ayarı, ilişkili kolonlarda bağımsızlık varsayımı hatası ve CREATE STATISTICS ile düzeltilmesi."
+tags: ["PostgreSQL", "ANALYZE", "Extended Statistics", "Cardinality", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 3
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Query Planner'ın doğru planı seçebilmesi için her filtrenin kaç satır döndüreceğini (**Cardinality Estimation**) doğru tahmin etmesi gerekir. Bu tahminler tablonun kendisinden değil, `ANALYZE` (veya `autovacuum` daemon'u) tarafından toplanıp `pg_statistic` kataloğuna yazılan örneklemlerden üretilir.
+
+---
+
+## 1. `pg_stats` Neler Tutar ve `default_statistics_target`
+
+İnsan tarafından okunabilir görünüm olan `pg_stats` her sütun için şu özetleri saklar:
+- **`null_frac` & `avg_width`:** `NULL` oranı ve ortalama bayt genişliği.
+- **`n_distinct`:** Sütundaki tahmini tekil değer sayısı (pozitifse mutlak sayı, negatifse toplam satıra oranı; ör. `-1.0` = tümü benzersiz).
+- **`most_common_vals` (`MCV`) & `most_common_freqs`:** En sık tekrar eden değerler ve yüzdeleri.
+- **`histogram_bounds`:** MCV dışındaki değerlerin eşit frekanslı dağılım sınırları.
+
+`default_statistics_target` (varsayılan `100`) hem MCV/histogram kovası sayısını hem de `ANALYZE`'ın kaç satır örnekleyeceğini (`300 × target = 30.000` satır) belirler. Çok büyük ve dengesiz (skewed) tablolarda sütun bazında `ALTER TABLE ... ALTER COLUMN ... SET STATISTICS 1000;` ile hassasiyet artırılabilir.
+
+---
+
+## 2. Bağımlı Kolon Tuzağı ve `CREATE STATISTICS`
+
+Planner varsayılan olarak iki `WHERE` koşulunun **istatistiksel olarak bağımsız** olduğunu varsayar ve seçicilikleri çarpar (`P(A ve B) = P(A) × P(B)`). Örneğin `country = 'TR'` (%10) ve `city = 'Alanya'` (%10) aslında birebir ilişkiliyse gerçek oran %10'dur; ancak planner `0.10 × 0.10 = %1` tahmin eder ve 10 kat küçük bir Join/Scan planı seçer.
+
+<Mermaid
+  title="1. Bağımlı Kolonlarda Extended Statistics Etkisi"
+  ariaLabel="CREATE STATISTICS olmadan çarpım hatası, oluşturulduktan sonra gerçek korelasyon tahmini"
+  code={`
+flowchart LR
+    Filter["country='TR' (%10)<br/>AND city='Alanya' (%10)"] --> NoStat["Extended Stats YOK<br/>(0.10 x 0.10 = %1 Tahmin)"]
+    Filter --> WithStat["CREATE STATISTICS (dependencies)<br/>(Gerçek Bağımlılık = %10 Tahmin)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+
+    class Filter primary
+    class NoStat warn
+    class WithStat fast
+`}
+  summarySteps={[
+    "1. Tekil sütun istatistikleri sütunlar arası ilişkiyi bilmez; olasılıkları çarparak ciddi düşük tahmin (underestimation) üretir.",
+    "2. CREATE STATISTICS ile dependencies ve ndistinct istatistikleri toplandığında planner doğru satır sayısına yaklaşır."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: 8.5x Tahmin Hatasını `CREATE STATISTICS` ile Düzeltme
+
+`postgres:18-alpine` üzerinde 400.000 satırlık `geo_orders` tablosunda (`40.000` satır `'TR'` + `'Alanya'`, geri kalan `360.000` satır diğer 9 ülke/şehir çifti) test edilmiştir.
+
+### Problem: `CREATE STATISTICS` Yokken (8.5x Sapma)
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM geo_orders WHERE country = 'TR' AND city = 'Alanya';
+```
+
+Gerçek Çıktı (Worker Başına):
+```text
+ ->  Parallel Seq Scan on geo_orders  (cost=0.00..6077.41 rows=2346 width=0) (actual time=0.017..17.280 rows=20000.00 loops=2)
+       Filter: ((country = 'TR'::text) AND (city = 'Alanya'::text))
+```
+Gerçekte worker başına `20.000` satır (toplam `40.000`) gelmesine rağmen planner `rows=2346` tahmin etti (**8.5x düşük tahmin**). Çok tablolu bir `JOIN` içinde bu hata `Nested Loop` seçilmesine ve sorgunun dakikalar sürmesine yol açar.
+
+### Çözüm: `CREATE STATISTICS` + `ANALYZE`
+```sql
+CREATE STATISTICS s_geo_dep (dependencies, ndistinct) ON country, city FROM geo_orders;
+ANALYZE geo_orders;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM geo_orders WHERE country = 'TR' AND city = 'Alanya';
+```
+
+Gerçek Çıktı:
+```text
+ ->  Parallel Seq Scan on geo_orders  (cost=0.00..6077.41 rows=23835 width=0) (actual time=0.016..16.369 rows=20000.00 loops=2)
+       Filter: ((country = 'TR'::text) AND (city = 'Alanya'::text))
+```
+**Sonuç:** Tahmin `rows=2346`'dan **`rows=23835`** değerine yükselerek gerçek (`20000`) ile uyumlu hale gelmiştir.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Multivariate Statistics Examples (Chapter 73.2)",
+      url: "https://www.postgresql.org/docs/current/multivariate-statistics-examples.html"
+    },
+    {
+      title: "PostgreSQL Documentation: CREATE STATISTICS",
+      url: "https://www.postgresql.org/docs/current/sql-createstatistics.html"
+    },
+    {
+      title: "PostgreSQL Documentation: The pg_stats View",
+      url: "https://www.postgresql.org/docs/current/view-pg-stats.html"
+    }
+  ]}
+/>

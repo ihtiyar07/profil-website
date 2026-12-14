@@ -192,6 +192,36 @@ export const navSections: NavSection[] = [
             href: '/posts/postgresql-index-ve-constraint-iliskisi'
           }
         ]
+      },
+      {
+        title: 'Query Planner & Performans',
+        href: '/posts/postgresql-query-planner-ve-performans-analizi',
+        children: [
+          {
+            title: 'EXPLAIN & BUFFERS Okuma',
+            href: '/posts/postgresql-explain-analyze-ve-buffers-rehberi'
+          },
+          {
+            title: 'Scan & Join Algoritmaları',
+            href: '/posts/postgresql-scan-tipleri-ve-join-algoritmalari'
+          },
+          {
+            title: 'İstatistikler & Cardinality',
+            href: '/posts/postgresql-istatistikler-ve-extended-statistics'
+          },
+          {
+            title: 'Maliyet, Parallel, JIT & CTE',
+            href: '/posts/postgresql-planner-maliyet-parallel-jit-ve-cte'
+          },
+          {
+            title: 'Prepared Statements & Cache',
+            href: '/posts/postgresql-prepared-statements-ve-plan-cache'
+          },
+          {
+            title: 'Production Analiz & Regresyon',
+            href: '/posts/postgresql-production-performans-analizi-ve-regresyon'
+          }
+        ]
       }
     ]
   },

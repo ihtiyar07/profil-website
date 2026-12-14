@@ -1,0 +1,112 @@
+---
+title: "EXPLAIN (ANALYZE, BUFFERS) Okuma Rehberi"
+slug: "postgresql-explain-analyze-ve-buffers-rehberi"
+date: "2026-12-14"
+lang: "tr"
+summary: "EXPLAIN vs EXPLAIN ANALYZE farkı, plan ağacını en içten dışa okuma, cost/rows/loops değerleri ve shared hit, shared read ile temp spill teşhisi."
+tags: ["PostgreSQL", "EXPLAIN", "BUFFERS", "Query Planner", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 1
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Bir sorgunun neden yavaş çalıştığını tahmin etmek yerine ölçmenin tek yolu **`EXPLAIN (ANALYZE, BUFFERS)`** çıktısını okumaktır. Tek başına `EXPLAIN` sorguyu çalıştırmaz, yalnızca planner'ın *tahminlerini* gösterir. `ANALYZE` eklendiğinde sorgu gerçekten çalıştırılır ve tahminlerle gerçek değerler yan yana basılır.
+
+> **Güvenlik Kuralı:** `UPDATE` veya `DELETE` sorgularını production'da `EXPLAIN ANALYZE` ile test edecekseniz mutlaka `BEGIN; EXPLAIN (ANALYZE, BUFFERS) ...; ROLLBACK;` bloğu içinde çalıştırın.
+
+---
+
+## 1. Plan Ağacı Nasıl Okunur?
+
+PostgreSQL plan çıktısı bir ağaçtır ve yürütme sırası **en içteki (en çok girintili) düğümden dışarıya doğru** okunur. Her düğümde iki parantez bloğu bulunur:
+
+1. **Tahmin Bloğu:** `(cost=0.00..3920.00 rows=200000 width=37)`
+   - `startup cost` (`0.00`): İlk satırın dönmeye başlaması için gereken tahmini maliyet.
+   - `total cost` (`3920.00`): Tüm satırların tamamlanması için gereken tahmini maliyet (birim: sıralı sayfa okuması = `1.0`).
+   - `rows`: Planner'ın bu adımdan beklediği satır sayısı.
+2. **Gerçekleşme Bloğu:** `(actual time=0.016..15.798 rows=200000.00 loops=1)`
+   - `actual time`: Milisaniye cinsinden gerçek süre. Eğer `loops > 1` ise (ör. Nested Loop iç tarafı), `actual time` ve `rows` **döngü başına ortalama** değerdir; toplam süre `actual time × loops` olarak hesaplanır.
+
+<Mermaid
+  title="1. BUFFERS Metriklerinin Bellek ve Disk Akışı"
+  ariaLabel="shared hit, shared read ve temp written sayaçlarının shared_buffers, OS cache ve temp disk ile ilişkisi"
+  code={`
+flowchart LR
+    Exec["Executor Düğümü"] -->|"Sayfa shared_buffers'da"| Hit["shared hit<br/>(En Hızlı Bellek)"]
+    Exec -->|"shared_buffers'da YOK"| Read["shared read<br/>(OS Page Cache veya Disk)"]
+    Exec -->|"Sort / Hash work_mem Aştı"| Temp["temp read / written<br/>(Geçici Disk Dosyası)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class Exec primary
+    class Hit fast
+    class Read,Temp warn
+`}
+  summarySteps={[
+    "1. shared hit, istenen 8KB sayfanın doğrudan PostgreSQL shared_buffers havuzunda bulunduğunu gösterir.",
+    "2. shared read, sayfanın shared_buffers içinde olmadığını ve OS page cache'ten veya fiziksel diskten okunması gerektiğini belirtir.",
+    "3. temp written, Sort veya Hash gibi bellek içi operasyonların sınırı aşıp geçici disk dosyalarına taştığını gösterir."
+  ]}
+/>
+
+---
+
+## 2. Laboratuvar: `temp written` Disk Taşması Teşhisi
+
+`postgres:18-alpine` üzerinde 200.000 satırlık `sort_lab` tablosunda sıralama (`ORDER BY hash_val`) işlemi önce düşük `work_mem = '1MB'`, ardından `'32MB'` ile test edilmiştir.
+
+### Problem: Küçük `work_mem` ile Disk Spill
+```sql
+SET work_mem = '1MB';
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, hash_val FROM sort_lab ORDER BY hash_val;
+```
+
+Gerçek Çıktı:
+```text
+ Sort  (cost=32470.64..32970.64 rows=200000 width=37) (actual time=404.461..462.935 rows=200000.00 loops=1)
+   Sort Key: hash_val
+   Sort Method: external merge  Disk: 9208kB
+   Buffers: shared hit=1920, temp read=2302 written=2318
+   ->  Seq Scan on sort_lab  (cost=0.00..3920.00 rows=200000 width=37) (actual time=0.016..15.798 rows=200000.00 loops=1)
+         Buffers: shared hit=1920
+ Execution Time: 471.808 ms
+```
+`Sort Method: external merge Disk: 9208kB` ve `temp read=2302 written=2318` satırları, sıralamanın belleğe sığmayıp geçici disk dosyalarına (~18 MB I/O) taştığını kanıtlar.
+
+### Çözüm: Yeterli `work_mem` ile Bellek İçi Sıralama
+```sql
+SET work_mem = '32MB';
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, hash_val FROM sort_lab ORDER BY hash_val;
+```
+
+Gerçek Çıktı:
+```text
+ Sort  (cost=21529.64..22029.64 rows=200000 width=37) (actual time=366.168..398.851 rows=200000.00 loops=1)
+   Sort Key: hash_val
+   Sort Method: quicksort  Memory: 17082kB
+   Buffers: shared hit=1920
+   ->  Seq Scan on sort_lab  (cost=0.00..3920.00 rows=200000 width=37) (actual time=0.019..17.021 rows=200000.00 loops=1)
+         Buffers: shared hit=1920
+ Execution Time: 409.310 ms
+```
+**Sonuç:** `external merge` yerine `quicksort Memory: 17082kB` kullanıldı ve `temp` disk yazımı tamamen sıfırlandı.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Using EXPLAIN (Chapter 14.1)",
+      url: "https://www.postgresql.org/docs/current/using-explain.html"
+    },
+    {
+      title: "PostgreSQL Documentation: EXPLAIN Command Reference",
+      url: "https://www.postgresql.org/docs/current/sql-explain.html"
+    },
+    {
+      title: "PostgreSQL Wiki: Using EXPLAIN",
+      url: "https://wiki.postgresql.org/wiki/Using_EXPLAIN"
+    }
+  ]}
+/>

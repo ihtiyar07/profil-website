@@ -1,0 +1,119 @@
+---
+title: "Planner Maliyet Parametreleri, Parallel Query, JIT, CTE ve Join Order"
+slug: "postgresql-planner-maliyet-parallel-jit-ve-cte"
+date: "2026-12-14"
+lang: "tr"
+summary: "random_page_cost ve effective_cache_size, Parallel Query (Gather), JIT kapatma kriteri, PG12+ CTE materialization davranışı ve join_collapse_limit ile Join Order."
+tags: ["PostgreSQL", "JIT", "Parallel Query", "CTE", "Join Order", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 4
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Query Planner'ın ürettiği maliyet sayıları donanım varsayımlarına, paralel işçi sınırlarına, JIT derlemesine ve çok tablolu Join sıralama limitlerine doğrudan bağlıdır.
+
+---
+
+## 1. Maliyet Parametreleri, Join Order ve Parallel Query
+
+### Maliyet Tahmin Parametreleri
+- **`random_page_cost` (Varsayılan `4.0`):** `seq_page_cost` (`1.0`) değerine kıyasla rastgele sayfa okuma maliyetini belirler. Mekanik disk (HDD) döneminden kalma `4.0` değeri planner'ı indeks yerine `Seq Scan`'e itebilir; SSD/NVMe sistemlerde `1.1`–`1.5` aralığı yaygın başlangıç örnekleridir (kesin değer depolama G/Ç profiline göre doğrulanmalıdır).
+- **`effective_cache_size`:** Bellek ayıran bir parametre değil; planner'a PostgreSQL `shared_buffers` ve işletim sistemi page cache toplamının yaklaşık ne kadar önbellek sağlayabileceğine dair verilen bir **kapasite tahminidir**.
+
+### Join Order (`join_collapse_limit`, `from_collapse_limit`)
+PostgreSQL çok tablolu `JOIN` sorgularında en iyi birleştirme sırasını bulmak için dinamik programlama kullanır. Varsayılan **`join_collapse_limit = 8`** ve **`from_collapse_limit = 8`** sınırına kadar tüm alt sorgu/join kombinasyonları yeniden sıralanır; tablo sayısı 8'i aşarsa planner yazdığınız `JOIN` sırasına bağlı kalır (veya `geqo_threshold = 12` sonrası genetik algoritma GEQO devreye girer). Çoklu join'de ilk adımdaki küçük bir cardinality hatası sonraki adımlarda kartopu gibi büyür.
+
+### Parallel Query (`Gather`)
+Büyük `Seq Scan`, `Hash Join` ve `Aggregate` düğümleri `max_parallel_workers_per_gather` (varsayılan `2`) kadar işçi süreç başlatabilir. Küçük sorgularda süreç başlatma maliyeti (`parallel_setup_cost = 1000`) nedeniyle açılmaz.
+
+---
+
+## 2. JIT ve CTE Tuzakları
+
+### JIT (Just-In-Time Compilation) Ne Zaman Kapatılmalı?
+PostgreSQL 12+ ile varsayılan açık (`jit = on`) gelen LLVM tabanlı JIT derlemesi, milyonlarca satır tarayan uzun analitik sorgularda ifade hesaplamasını hızlandırır. Ancak maliyeti `jit_above_cost` (varsayılan `100000`) sınırını geçen orta/küçük OLTP sorgularında **LLVM derleme süresi (`Emission / Optimization`) sorgunun kendisinden uzun sürebilir**. Yüksek eşzamanlılıklı OLTP sistemlerinde `jit = off` yapmak sık uygulanan bir koruma önlemidir.
+
+### CTE Materialization (PG12+)
+PostgreSQL 12 öncesinde her `WITH cte AS (...)` bloğu bir optimizasyon bariyeriydi (`MATERIALIZED`). PG12+ ile CTE yalnızca bir kez referans ediliyorsa ve yan etkisi yoksa otomatik olarak ana sorguya gömülür (`NOT MATERIALIZED`), böylece dış `WHERE` filtreleri indekse indirilebilir.
+
+<Mermaid
+  title="1. PG12+ CTE Materialized vs Not Materialized Akışı"
+  ariaLabel="NOT MATERIALIZED ile filtrenin indekse inmesi, MATERIALIZED ile tüm tablonun temp alana yazılması"
+  code={`
+flowchart LR
+    CTE["WITH cte AS (SELECT * FROM orders)"] -->|"NOT MATERIALIZED"| Push["Filtre İndekse İner<br/>(Index Only Scan - 0.42 ms)"]
+    CTE -->|"MATERIALIZED"| Barrier["Tüm Tablo Temp'e Yazılır<br/>(Seq Scan + Disk Spill - 72.6 ms)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class CTE primary
+    class Push fast
+    class Barrier warn
+`}
+  summarySteps={[
+    "1. NOT MATERIALIZED CTE, dış sorgudaki WHERE customer_id = 42 filtresini doğrudan alt tabloya indirir.",
+    "2. MATERIALIZED CTE önce 300.000 satırı geçici alana yazar, sonra filtreler."
+  ]}
+/>
+
+---
+
+## 3. Laboratuvar: JIT Yavaşlaması ve CTE Bariyeri
+
+`postgres:18-alpine` üzerinde 300.000 satırlık `orders_scan` tablosuyla yürütülen testler:
+
+### Test 1: `jit = on` vs `jit = off`
+```sql
+SET jit = on; SET jit_above_cost = 1000;
+EXPLAIN (ANALYZE, BUFFERS) SELECT sum(id * 1.1 + amount) FROM orders_scan WHERE customer_id <= 150;
+
+SET jit = off;
+EXPLAIN (ANALYZE, BUFFERS) SELECT sum(id * 1.1 + amount) FROM orders_scan WHERE customer_id <= 150;
+```
+
+Gerçek Çıktılar:
+```text
+-- jit = on:
+ JIT:
+   Functions: 12
+   Timing: Generation 2.051 ms, Optimization 2.394 ms, Emission 30.816 ms, Total 35.260 ms
+ Execution Time: 265.388 ms
+
+-- jit = off:
+ Execution Time: 82.675 ms
+```
+`jit = off` edildiğinde aynı sorgu **3.2 kat hızlandı** (`265.388 ms` → `82.675 ms`).
+
+### Test 2: CTE `NOT MATERIALIZED` vs `MATERIALIZED`
+```text
+-- NOT MATERIALIZED:
+ Index Only Scan using idx_os_cust on orders_scan  (actual time=0.054..0.236 rows=1500.00 loops=1)
+   Buffers: shared hit=5
+ Execution Time: 0.424 ms
+
+-- MATERIALIZED:
+ CTE cte -> Seq Scan on orders_scan (rows=300000)
+   Storage: Disk  Maximum Storage: 9608kB
+   Buffers: shared hit=1911, temp written=1201
+ Execution Time: 72.650 ms
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: Planner Cost Constants (Chapter 20.7.2)",
+      url: "https://www.postgresql.org/docs/current/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS"
+    },
+    {
+      title: "PostgreSQL Documentation: Just-in-Time Compilation (Chapter 30)",
+      url: "https://www.postgresql.org/docs/current/jit.html"
+    },
+    {
+      title: "PostgreSQL Documentation: WITH Queries (Common Table Expressions)",
+      url: "https://www.postgresql.org/docs/current/queries-with.html"
+    }
+  ]}
+/>

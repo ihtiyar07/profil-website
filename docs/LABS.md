@@ -342,6 +342,34 @@ docker run --rm -i postgres:18-alpine sh -c '
 
 ---
 
+### Senaryo K: Query Planner (`CREATE STATISTICS`, `auto_explain`, `pg_stat_statements`, `Plan Cache`)
+
+```bash
+docker run --rm -d --name pg-lab-planner --shm-size=512m -e POSTGRES_PASSWORD=labpass postgres:18-alpine \
+  -c shared_preload_libraries=pg_stat_statements,auto_explain \
+  -c auto_explain.log_min_duration=50ms -c auto_explain.log_analyze=on -c auto_explain.log_buffers=on
+
+until docker exec pg-lab-planner pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+
+docker exec -i pg-lab-planner psql -U postgres <<'EOF'
+CREATE EXTENSION pg_stat_statements;
+CREATE TABLE geo_orders AS
+SELECT g AS id, CASE WHEN g % 10 = 0 THEN 'TR' ELSE 'C' || (g % 9) END AS country,
+       CASE WHEN g % 10 = 0 THEN 'Alanya' ELSE 'City' || (g % 9) END AS city
+FROM generate_series(1, 400000) g;
+VACUUM ANALYZE geo_orders;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM geo_orders WHERE country = 'TR' AND city = 'Alanya';
+CREATE STATISTICS s_geo_dep (dependencies, ndistinct) ON country, city FROM geo_orders;
+ANALYZE geo_orders;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM geo_orders WHERE country = 'TR' AND city = 'Alanya';
+EOF
+
+docker logs pg-lab-planner 2>&1 | grep -A 6 "duration:"
+docker rm -f -v pg-lab-planner
+```
+
+---
+
 ## 4. Test Sonu Zorunlu Temizlik Protokolü
 
 Her test seansı bittikten sonra aşağıdaki komut çalıştırılarak sistemde artık kalmadığı teyit edilmelidir:

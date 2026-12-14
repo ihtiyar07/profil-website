@@ -1,0 +1,107 @@
+---
+title: "Prepared Statements ve Plan Cache: Custom vs Generic Plan"
+slug: "postgresql-prepared-statements-ve-plan-cache"
+date: "2026-12-14"
+lang: "tr"
+summary: "PostgreSQL Prepared Statement plan önbellekleme mekanizması, ilk 5 çalıştırmadan sonra Generic Plan geçişi, skewed veri riski ve plan_cache_mode çözümü."
+tags: ["PostgreSQL", "Prepared Statements", "Plan Cache", "OLTP", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 5
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Spring Boot, JDBC, Go `pgx` veya PgBouncer kullanan OLTP uygulamalarında SQL sorguları neredeyse her zaman **Prepared Statement (`$1`, `$2`)** olarak çalıştırılır. Bu yöntem parse/plan CPU maliyetini azaltır ancak dengesiz (skewed) veri dağılımında beklenmedik performans düşüşlerine yol açabilir.
+
+---
+
+## 1. Custom Plan vs Generic Plan Mekanizması
+
+PostgreSQL bir Prepared Statement'ı ilk kez `PREPARE` ettiğinde henüz parametre değerlerini bilmediği için hemen tek bir plan üretip kilitlemez; bunun yerine:
+
+1. **İlk 5 Çalıştırma (`Custom Plan`):** Her `EXECUTE` çağrısında gerçek parametre değerini (`$1 = 'rare'`) kullanarak özel bir plan üretir.
+2. **6. Çalıştırma Kararı (`Generic Plan`):** Planner parametre değerlerinden bağımsız genel bir **Generic Plan** maliyeti hesaplar ve bunu ilk 5 Custom Plan'ın *ortalama maliyetiyle* kıyaslar. Eğer Generic Plan maliyeti daha pahalı değilse, 6. çalıştırmadan itibaren oturum boyunca **Generic Plan'a kilitlenir**.
+
+<Mermaid
+  title="1. Prepared Statement Custom vs Generic Plan Geçişi"
+  ariaLabel="İlk 5 çalıştırmada Custom Plan, 6. çalıştırmada maliyet kıyaslamasıyla Generic Plan seçimi"
+  code={`
+flowchart LR
+    Exec["EXECUTE q($1)"] --> Count{"Çalıştırma <= 5?"}
+    Count -->|"Evet (1..5)"| Custom["Custom Plan<br/>(Parametre Değerine Özel)"]
+    Count -->|"Hayır (6+)"| Compare{"Generic Cost <=<br/>Ort. Custom Cost?"}
+    Compare -->|"Evet"| Generic["Generic Plan'a Kilitlen<br/>(İndeks / Seq Riski)"]
+    Compare -->|"Hayır"| Custom
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class Exec,Count,Compare primary
+    class Custom fast
+    class Generic warn
+`}
+  summarySteps={[
+    "1. İlk 5 çalıştırmada gerçek parametre değerleri (MCV/histogram) kullanılarak Custom Plan üretilir.",
+    "2. İlk 5 çalıştırma yüksek maliyetli ('common') değerlerle yapılırsa 6. çalıştırmada nadir ('rare') değerler için bile Generic Plan seçilebilir."
+  ]}
+/>
+
+### Neden Tehlikelidir?
+Bir tabloda `status = 'common'` %99.95, `status = 'rare'` %0.05 oranında bulunsun. Eğer bağlantı havuzundaki oturumda ilk 5 istek `'common'` parametresiyle gelirse ortalama Custom Plan maliyeti çok yüksek çıkar ve 6. çalıştırmada Generic Plan'a geçilir. Sonrasında `'rare'` parametresi geldiğinde bile planner `rows = 100000` varsayarak yavaş bir plan (`Seq Scan` veya `Hash Join`) çalıştırabilir.
+
+---
+
+## 2. Laboratuvar: 6. Çalıştırmada Generic Plan Kilidi ve `plan_cache_mode`
+
+`postgres:18-alpine` üzerinde 200.000 satırlık `skew_t` (`100` satır `'rare'`, `199.900` satır `'common'`) tablosuyla test edilmiştir.
+
+### Problem: İlk 5 `'common'` İsteği Sonrası `'rare'` İçin Generic Plan
+```sql
+PREPARE q_skew (text) AS SELECT count(*) FROM skew_t WHERE status = $1;
+
+-- İlk 5 çalıştırma yaygın değerle geliyor:
+EXECUTE q_skew('common'); -- (5 kez)
+
+-- 6. çalıştırmada nadir değer geliyor:
+EXPLAIN (ANALYZE, BUFFERS) EXECUTE q_skew('rare');
+```
+
+Gerçek Çıktı (`Index Cond: (status = $1)` ve `rows=100000` tahmini!):
+```text
+ Aggregate  (cost=2344.30..2344.31 rows=1 width=8) (actual time=0.080..0.081 rows=1.00 loops=1)
+   ->  Index Only Scan using idx_skew_status on skew_t  (cost=0.29..2094.30 rows=100000 width=0) (actual time=0.065..0.072 rows=100.00 loops=1)
+         Index Cond: (status = $1)
+```
+Burada `status = $1` görünmesi planın **Generic Plan**'a geçtiğini ve 100 satır yerine `100.000` satır beklediğini gösterir (bu sorgu `JOIN` içinde olsaydı `Nested Loop` yerine tüm tabloyu tarayan `Hash Join` seçilecekti).
+
+### Çözüm: `plan_cache_mode = force_custom_plan`
+```sql
+SET plan_cache_mode = force_custom_plan;
+EXPLAIN (ANALYZE, BUFFERS) EXECUTE q_skew('rare');
+```
+
+Gerçek Çıktı (`status = 'rare'` ve `rows=73`):
+```text
+ Aggregate  (cost=5.75..5.76 rows=1 width=8) (actual time=0.037..0.038 rows=1.00 loops=1)
+   ->  Index Only Scan using idx_skew_status on skew_t  (cost=0.29..5.57 rows=73 width=0) (actual time=0.022..0.029 rows=100.00 loops=1)
+         Index Cond: (status = 'rare'::text)
+```
+**Not:** `plan_cache_mode` (`auto` / `force_custom_plan` / `force_generic_plan`) yalnızca oturum veya sorgu bazlı sorunlarda hedefli kullanılmalıdır; tüm veritabanında `force_custom_plan` açmak yoğun OLTP sistemlerinde planlama CPU yükünü artırır.
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: PREPARE and Plan Caching",
+      url: "https://www.postgresql.org/docs/current/sql-prepare.html"
+    },
+    {
+      title: "PostgreSQL Documentation: plan_cache_mode",
+      url: "https://www.postgresql.org/docs/current/runtime-config-query.html#GUC-PLAN-CACHE-MODE"
+    },
+    {
+      title: "PostgreSQL Source Code: src/backend/utils/cache/plancache.c",
+      url: "https://github.com/postgres/postgres/blob/master/src/backend/utils/cache/plancache.c"
+    }
+  ]}
+/>

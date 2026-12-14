@@ -1,0 +1,124 @@
+---
+title: "Production Performans Analizi: pg_stat_statements, auto_explain, HypoPG ve Plan Regresyonu"
+slug: "postgresql-production-performans-analizi-ve-regresyon"
+date: "2026-12-14"
+lang: "tr"
+summary: "Canlı sistemde pg_stat_statements, auto_explain, pg_stat_activity wait event ayrımı, HypoPG sanal indeks, pg_hint_plan ve Query Plan Regression yönetimi."
+tags: ["PostgreSQL", "pg_stat_statements", "auto_explain", "HypoPG", "Performans", "Laboratuvar"]
+parent: "postgresql-query-planner-ve-performans-analizi"
+order: 6
+---
+import Mermaid from '../../components/Mermaid.astro';
+import References from '../../components/References.astro';
+
+Production ortamında bir sorgunun yavaşlaması her zaman kötü bir Execution Plan anlamına gelmez. Yavaşlık **kilit beklemesinden (`Lock`)**, **disk G/Ç kuyruğundan (`IO`)**, **CPU darboğazından** veya sürüm/istatistik değişimi sonrası yaşanan bir **Plan Regresyonundan** kaynaklanıyor olabilir.
+
+---
+
+## 1. Adım: Plan Sorunu mu, Bekleme (`Wait Event`) Sorunu mu?
+
+İlk kontrol **`pg_stat_activity`** ve **`pg_locks`** üzerinden yapılır (`Planning Time` vs `Execution Time` ve `wait_event_type` ayrımı):
+
+```sql
+SELECT pid, state, wait_event_type, wait_event,
+       now() - query_start AS duration,
+       left(query, 80) AS query_snippet
+FROM pg_stat_activity
+WHERE state <> 'idle' AND pid <> pg_backend_pid()
+ORDER BY duration DESC;
+```
+- `wait_event_type = 'Lock'`: Sorgu yavaş değildir, başka bir transaksiyonun kilidini bekliyordur.
+- `wait_event_type = 'IO'`: Veri okuma/WAL yazma darboğazı vardır.
+- `wait_event_type IS NULL` (CPU'da aktif çalışıyor): Sorgu yoğun hesaplama, yanlış plan veya `temp spill` yapıyordur.
+
+---
+
+## 2. Teşhis Araçları: `pg_stat_statements`, `auto_explain`, `hypopg` ve `pg_hint_plan`
+
+<Mermaid
+  title="1. Production Performans Teşhis ve Müdahale Akışı"
+  ariaLabel="pg_stat_statements ile tespit, auto_explain ile plan yakalama, hypopg ile sanal indeks testi"
+  code={`
+flowchart LR
+    PGS["1. pg_stat_statements<br/>(En Pahalı Sorguları Bul)"] --> Auto["2. auto_explain<br/>(Gerçek Planı Loga Düşür)"]
+    Auto --> Fix{"Kök Neden?"}
+    Fix -->|"Eksik İndeks"| Hypo["3. hypopg<br/>(Sanal İndeksle Sıfır Maliyetli Test)"]
+    Fix -->|"Yanlış İstatistik"| Stat["ANALYZE / CREATE STATISTICS"]
+    Fix -->|"Son Çare"| Hint["4. pg_hint_plan<br/>(Plan Zorlama)"]
+
+    classDef primary fill:#EFF6FF,stroke:#1D4ED8,stroke-width:2px,color:#0F172A
+    classDef fast fill:#F0FDFA,stroke:#0D9488,stroke-width:1.5px,color:#042F2E
+    classDef warn fill:#F5F5F4,stroke:#78716C,stroke-width:1.5px,color:#292524
+
+    class PGS,Auto,Fix primary
+    class Hypo,Stat fast
+    class Hint warn
+`}
+  summarySteps={[
+    "1. pg_stat_statements toplam süre (total_exec_time) ve ortalama süreye göre en maliyetli sorguları listeler.",
+    "2. auto_explain belirli eşiği aşan sorguların gerçek EXPLAIN (ANALYZE, BUFFERS) çıktısını otomatik loglar.",
+    "3. hypopg canlı tabloya fiziksel indeks açmadan planner'ın o indeksi seçip seçmeyeceğini test eder."
+  ]}
+/>
+
+- **`log_min_duration_statement` vs `auto_explain`:** `log_min_duration_statement = 500ms` yalnızca yavaş sorgunun SQL metnini loglar; `auto_explain` (`shared_preload_libraries`) ise o anki parametrelerle oluşan **gerçek execution planını** ve `BUFFERS` değerlerini loga yazar.
+- **`hypopg`:** `SELECT hypopg_create_index('CREATE INDEX ON orders (customer_id)');` ile diskte yer kaplamadan ve tabloyu kilitlemeden aynı oturumda `EXPLAIN` çalıştırıp planner'ın yeni indeksi seçip seçmediğini doğrulamayı sağlar.
+- **`pg_hint_plan`:** İstatistik ve maliyet ayarları yetersiz kaldığında sorgu yorumuyla (`/*+ HashJoin(a b) */`) plan zorlamaya yarar; ancak veri dağılımı değiştiğinde eski hint'ler zararlı olabileceği için geçici/son çare olarak kullanılmalıdır.
+
+### Query Plan Regression (Plan Gerilemesi)
+PostgreSQL major upgrade sonrası, yeni bir indeks eklendiğinde veya `ANALYZE` istatistikleri güncellendiğinde dün 5 ms süren bir sorgu bugün 5 saniyeye çıkabilir. Çözüm için upgrade öncesi ve sonrası `pg_stat_statements` anlık görüntüleri (`mean_exec_time`, `shared_blks_read`) kıyaslanmalı ve `auto_explain` logları üzerinden önceki/sonraki plan düğümleri karşılaştırılmalıdır.
+
+---
+
+## 3. Laboratuvar: `pg_stat_statements` ve `auto_explain` Çıktıları
+
+`postgres:18-alpine` üzerinde `shared_preload_libraries=pg_stat_statements,auto_explain` (`auto_explain.log_min_duration=50ms`, `log_analyze=on`, `log_buffers=on`) ile başlatılan sunucuda alınan gerçek çıktılar:
+
+```sql
+SELECT substring(query, 1, 55) AS query_snippet,
+       calls,
+       round(total_exec_time::numeric, 2) AS total_ms,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
+       shared_blks_hit
+FROM pg_stat_statements
+WHERE query NOT LIKE '%pg_stat_statements%'
+ORDER BY total_exec_time DESC
+LIMIT 5;
+```
+
+Gerçek `pg_stat_statements` Çıktısı:
+```text
+                      query_snippet                      | calls | total_ms | mean_ms | shared_blks_hit 
+---------------------------------------------------------+-------+----------+---------+-----------------
+ INSERT INTO geo_orders ...                              |     1 |  1221.97 | 1221.97 |          958589
+ INSERT INTO orders_scan ...                             |     1 |   974.14 |  974.14 |          755676
+ INSERT INTO bm_t SELECT g, g % $1, g % $2, repeat($3, $ |     1 |   933.10 |  933.10 |          761085
+ EXPLAIN (ANALYZE, BUFFERS) SELECT id, hash_val FROM sor |     2 |   881.94 |  440.97 |            3858
+```
+
+Gerçek `auto_explain` Sunucu Log Çıktısı:
+```text
+LOG:  duration: 470.553 ms  plan:
+	Query Text: EXPLAIN (ANALYZE, BUFFERS) SELECT id, hash_val FROM sort_lab ORDER BY hash_val;
+	Sort  (cost=32470.64..32970.64 rows=200000 width=37) (actual time=404.461..462.935 rows=200000.00 loops=1)
+	  Sort Key: hash_val
+	  Sort Method: external merge  Disk: 9208kB
+	  Buffers: shared hit=1920, temp read=2302 written=2318
+```
+
+<References
+  items={[
+    {
+      title: "PostgreSQL Documentation: pg_stat_statements",
+      url: "https://www.postgresql.org/docs/current/pgstatstatements.html"
+    },
+    {
+      title: "PostgreSQL Documentation: auto_explain",
+      url: "https://www.postgresql.org/docs/current/auto-explain.html"
+    },
+    {
+      title: "HypoPG — Hypothetical Indexes for PostgreSQL",
+      url: "https://hypopg.readthedocs.io/"
+    }
+  ]}
+/>
